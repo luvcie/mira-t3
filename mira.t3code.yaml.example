@@ -167,6 +167,12 @@ index:
 # On Forgejo, Mira's token account approves and merges, so it needs write access to
 # the repo and must be allowed to merge into the base branch. Forgejo does not let a
 # PR's author approve it, so PRs opened by that account are approved by no one.
+# Unresolved bot review threads block auto-merge on every forge. Forgejo's API can't
+# resolve a conversation, so there a thread counts as resolved when someone resolves
+# it in Forgejo's web UI, or when Mira's own fix verification on a later push confirms
+# it fixed (needs review.auto_resolve_conversations, on by default). Mira keeps those
+# in its app database, so they stay resolved after a restart, but the conversation
+# stays open in Forgejo's UI. A thread Mira has not confirmed fixed still blocks.
 # auto_merge:
 #   enabled: false
 #   platforms: [github]  # add forgejo to auto-merge there too

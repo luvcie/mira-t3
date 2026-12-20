@@ -481,3 +481,354 @@ class TestRemoveLabel:
 
         assert requests == []
         assert isinstance(error, ProviderError)
+
+
+# ── review threads: resolver and Mira-verified fixes ─────────────────────────
+
+_THREADS_PR = "/api/v1/repos/example/app/pulls/7"
+
+
+def _threads_pr(number: int = 7, repo: str = "app") -> PRInfo:
+    return PRInfo(
+        title="Synthetic",
+        description="",
+        base_branch="main",
+        head_branch="topic",
+        url=f"https://forge.example.invalid/example/{repo}/pulls/{number}",
+        number=number,
+        owner="example",
+        repo=repo,
+        platform="forgejo",
+    )
+
+
+def _review_comment(
+    comment_id: int,
+    *,
+    user: str = "mira",
+    resolver: dict | None = None,
+    position: int = 0,
+    original_position: int = 0,
+) -> dict:
+    """A PullReviewComment as Forgejo 15 returns it: no "resolved", no "line"."""
+    return {
+        "id": comment_id,
+        "body": f"Issue {comment_id}",
+        "path": "src/app.py",
+        "position": position,
+        "original_position": original_position,
+        "commit_id": "abc12345",
+        "original_commit_id": "abc12345",
+        "diff_hunk": "@@ -1 +1 @@",
+        "html_url": f"https://forge.example.invalid/example/app/pulls/7#issuecomment-{comment_id}",
+        "pull_request_review_id": 0,
+        "pull_request_url": "https://forge.example.invalid/example/app/pulls/7",
+        "resolver": resolver,
+        "user": {"login": user, "username": user},
+        "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-01T00:00:00Z",
+    }
+
+
+class TestReviewThreads:
+    @pytest.fixture
+    def app_db(self, monkeypatch, tmp_path):
+        from mira.dashboard import api
+        from mira.dashboard.db import AppDatabase
+
+        db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="admin")
+        monkeypatch.setattr(api, "_app_db", db)
+        return db
+
+    @pytest.fixture
+    def forge(self, monkeypatch):
+        """Mira's review (two comments, one resolved in the web UI), another of
+        Mira's reviews, and a human's review, served in Forgejo's shapes."""
+        reviews = {
+            1: (
+                "mira",
+                [
+                    _review_comment(11, position=10),
+                    _review_comment(12, resolver={"login": "ashe"}, original_position=4),
+                ],
+            ),
+            2: ("mira", [_review_comment(21, position=30)]),
+            3: ("ashe", [_review_comment(31, user="ashe", position=5)]),
+        }
+
+        def serve(request):
+            path = request.url.path
+            path = path[path.index("/api/v1") :]  # any install subpath serves the same PR
+            if path == "/api/v1/user":
+                return httpx.Response(200, json={"username": "mira"})
+            if path == f"{_THREADS_PR}/reviews":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"id": rid, "user": {"login": u, "username": u}, "stale": False}
+                        for rid, (u, _) in reviews.items()
+                    ],
+                )
+            for rid, (_, comments) in reviews.items():
+                if path == f"{_THREADS_PR}/reviews/{rid}/comments":
+                    return httpx.Response(200, json=comments)
+            if request.method == "POST":
+                raise AssertionError(f"unexpected write {request.method} {path}")
+            return httpx.Response(404, json={"message": "not found"})
+
+        client_type = httpx.AsyncClient
+        monkeypatch.setattr(
+            "mira.providers.forgejo.httpx.AsyncClient",
+            lambda **kwargs: client_type(transport=httpx.MockTransport(serve), **kwargs),
+        )
+        return reviews
+
+    @staticmethod
+    def _provider() -> ForgejoProvider:
+        provider = ForgejoProvider("synthetic")
+        provider._api = "https://forge.example.invalid/api/v1"
+        return provider
+
+    async def test_each_comment_is_a_thread_and_resolver_marks_it_resolved(self, app_db, forge):
+        threads = await self._provider().get_all_bot_threads(_threads_pr(), "mira")
+
+        by_id = {t.thread_id: t for t in threads}
+        assert set(by_id) == {"11", "12", "21"}  # the human's comment is not Mira's thread
+        assert by_id["12"].is_resolved  # resolved in Forgejo's web UI
+        assert not by_id["11"].is_resolved
+        assert not by_id["21"].is_resolved
+        # The line is position, or original_position for an old-side comment.
+        assert (by_id["11"].line, by_id["12"].line, by_id["21"].line) == (10, 4, 30)
+
+        unresolved = await self._provider().get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert sorted(t.thread_id for t in unresolved) == ["11", "21"]
+
+    async def test_verified_fixed_threads_stay_resolved_after_a_restart(
+        self, app_db, forge, monkeypatch, tmp_path
+    ):
+        from mira.dashboard import api
+        from mira.dashboard.db import AppDatabase
+
+        provider = self._provider()
+        assert await provider.resolve_threads(_threads_pr(), ["11"]) == 1
+
+        unresolved = await provider.get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert [t.thread_id for t in unresolved] == ["21"]  # not confirmed fixed: still open
+
+        # A restart: a new database connection and a new provider.
+        app_db.close()
+        monkeypatch.setattr(
+            api, "_app_db", AppDatabase(url=str(tmp_path / "app.db"), admin_password="admin")
+        )
+        unresolved = await self._provider().get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert [t.thread_id for t in unresolved] == ["21"]
+
+        # A later verification adds to the record instead of replacing it.
+        assert await self._provider().resolve_threads(_threads_pr(), ["21"]) == 1
+        assert await self._provider().get_unresolved_bot_threads(_threads_pr(), "mira") == []
+
+    async def test_fixes_are_recorded_per_pull_request(self, app_db, forge):
+        await self._provider().resolve_threads(_threads_pr(number=8), ["11", "21"])
+        await self._provider().resolve_threads(_threads_pr(repo="other"), ["11", "21"])
+
+        unresolved = await self._provider().get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert sorted(t.thread_id for t in unresolved) == ["11", "21"]
+
+    async def test_resolve_reports_nothing_resolved_when_it_cannot_save(
+        self, app_db, forge, monkeypatch
+    ):
+        def broken(*_args):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(app_db, "set_setting", broken)
+        assert await self._provider().resolve_threads(_threads_pr(), ["11"]) == 0
+        unresolved = await self._provider().get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert sorted(t.thread_id for t in unresolved) == ["11", "21"]
+
+    @pytest.mark.parametrize("stored", ["", "{not json", '["11", null]', "true", "FIXED", "fixed "])
+    async def test_corrupt_record_blocks_and_missing_one_is_not_fixed(
+        self, app_db, forge, caplog, stored
+    ):
+        from mira.fork import forgejo_fixed_threads
+
+        key = forgejo_fixed_threads._key("forge.example.invalid:443", "example", "app", 7, "11")
+        app_db.set_setting(key, stored)
+
+        with caplog.at_level("WARNING"):
+            unresolved = await self._provider().get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert sorted(t.thread_id for t in unresolved) == ["11", "21"]
+        assert "corrupt Forgejo fixed-thread record" in caplog.text  # not mistaken for missing
+
+        # Another thread's fix leaves the corrupt record as it is.
+        assert await self._provider().resolve_threads(_threads_pr(), ["21"]) == 1
+        assert app_db.get_setting(key) == stored
+        unresolved = await self._provider().get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert [t.thread_id for t in unresolved] == ["11"]
+
+    @pytest.mark.parametrize("bad_id", [None, 0, -3, "", "abc", True, {"id": 1}])
+    async def test_comment_without_a_usable_id_blocks_and_cannot_be_recorded(
+        self, app_db, forge, bad_id
+    ):
+        comment = _review_comment(1, position=7)
+        if bad_id is None:
+            del comment["id"]
+        else:
+            comment["id"] = bad_id
+        forge[2] = ("mira", [comment])  # Mira's only other review: one id-less comment
+
+        provider = self._provider()
+        assert await provider.resolve_threads(_threads_pr(), ["11"]) == 1
+        unresolved = await provider.get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert len(unresolved) == 1
+        no_id = unresolved[0].thread_id
+        assert no_id.startswith("no-id:") and unresolved[0].line == 7
+
+        # Even if verification calls it fixed, it is never recorded: it keeps blocking.
+        assert await provider.resolve_threads(_threads_pr(), [no_id]) == 0
+        unresolved = await provider.get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert [t.thread_id for t in unresolved] == [no_id]
+
+    async def test_fixes_are_recorded_per_forgejo_instance(self, app_db, forge):
+        other = self._provider()
+        other._api = "https://forge.example.invalid/git/api/v1"  # same host, other install
+        assert await other.resolve_threads(_threads_pr(), ["11", "21"]) == 2
+
+        unresolved = await self._provider().get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert sorted(t.thread_id for t in unresolved) == ["11", "21"]
+        unresolved = await other.get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert unresolved == []
+
+    @pytest.mark.parametrize(
+        ("api_url", "instance"),
+        [
+            ("https://forge.example.invalid/api/v1", "forge.example.invalid:443"),
+            ("https://forge.example.invalid:443/api/v1/", "forge.example.invalid:443"),
+            ("http://Forge.Example.Invalid/api/v1", "forge.example.invalid:80"),
+            ("HTTP://forge.example.invalid:443/api/v1", "forge.example.invalid:443"),
+            ("https://forge.example.invalid:3000/git/api/v1", "forge.example.invalid:3000/git"),
+            # Only the host is lowercased: the path is case-sensitive.
+            ("https://FORGE.example.invalid/Git/api/v1", "forge.example.invalid:443/Git"),
+            # IPv6 keeps its brackets, so the port can't run into the address.
+            ("https://[2001:DB8::1]:3000/api/v1", "[2001:db8::1]:3000"),
+            ("https://[2001:db8::1:3000]/api/v1", "[2001:db8::1:3000]:443"),
+            ("https://codeberg.org/api/v1", "codeberg.org:443"),
+        ],
+    )
+    def test_instance_id_keeps_host_port_and_subpath(self, api_url, instance):
+        from mira.fork import forgejo_fixed_threads
+
+        assert forgejo_fixed_threads.instance_id(api_url) == instance
+
+    @pytest.mark.parametrize(
+        ("one", "other"),
+        [
+            (
+                "https://forge.example.invalid/Git/api/v1",
+                "https://forge.example.invalid/git/api/v1",
+            ),
+            ("https://[2001:db8::1]:3000/api/v1", "https://[2001:db8::1:3000]/api/v1"),
+            ("https://forge.example.invalid/api/v1", "https://forge.example.invalid:3000/api/v1"),
+        ],
+    )
+    def test_distinct_instances_never_share_a_key(self, one, other):
+        from mira.fork import forgejo_fixed_threads as fft
+
+        keys = {fft._key(fft.instance_id(url), "example", "app", 7, "11") for url in (one, other)}
+        assert len(keys) == 2
+
+    @pytest.mark.parametrize(
+        "api_url",
+        [
+            "https://user:s3cret-token@/api/v1",  # no host
+            "https://user:s3cret-token@forge.example.invalid:99999/api/v1",  # bad port
+            "https://user:s3cret-token@forge.example.invalid:0/api/v1",  # port 0
+            "https://user:s3cret-token@[::1/api/v1",  # broken IPv6
+            "ftp://user:s3cret-token@forge.example.invalid/api/v1",  # no known port
+        ],
+    )
+    async def test_malformed_api_url_is_never_logged(self, app_db, forge, caplog, api_url):
+        from mira.fork import forgejo_fixed_threads
+
+        with pytest.raises(ValueError) as raised:
+            forgejo_fixed_threads.instance_id(api_url)
+        assert "s3cret" not in str(raised.value)
+
+        provider = self._provider()
+        provider._api = api_url
+        with caplog.at_level("DEBUG"):
+            assert await provider.resolve_threads(_threads_pr(), ["11"]) == 0
+        assert "s3cret" not in caplog.text
+        assert "cannot tell the Forgejo instance" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (11, "11"),
+            ("11", "11"),
+            ("0011", "11"),
+            (2**63 - 1, str(2**63 - 1)),
+            (2**63, None),
+            ("9" * 20, None),
+            ("9" * 5000, None),  # past int()'s digit limit: rejected, never raised
+            ("0" * 5000, None),
+            ("１２", None),  # non-ASCII digits
+            ("1e3", None),
+            (1.0, None),
+        ],
+    )
+    def test_comment_id_validation_fails_closed(self, value, expected):
+        from mira.fork import forgejo_fixed_threads
+
+        assert forgejo_fixed_threads.valid_comment_id(value) == expected
+
+    async def test_oversized_comment_id_blocks_instead_of_raising(self, app_db, forge):
+        forge[2] = ("mira", [_review_comment(1, position=7) | {"id": "9" * 5000}])
+
+        provider = self._provider()
+        unresolved = await provider.get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert [t.thread_id.startswith("no-id:") for t in unresolved] == [False, True]
+        assert await provider.resolve_threads(_threads_pr(), ["9" * 5000, "11"]) == 1
+        unresolved = await provider.get_unresolved_bot_threads(_threads_pr(), "mira")
+        assert [t.thread_id.startswith("no-id:") for t in unresolved] == [True]
+
+    def test_concurrent_writers_keep_every_fix(self, app_db, tmp_path, monkeypatch):
+        """Writers on separate connections to one database never drop each other's ids."""
+        import threading
+
+        from mira.dashboard import api
+        from mira.dashboard.db import AppDatabase
+        from mira.fork import forgejo_fixed_threads
+
+        dbs = [AppDatabase(url=str(tmp_path / "app.db"), admin_password="admin") for _ in range(4)]
+        local = threading.local()
+        monkeypatch.setattr(api, "_app_db", None)
+        monkeypatch.setattr(forgejo_fixed_threads, "_db", lambda: local.db)
+        start = threading.Barrier(len(dbs))
+        results: list[int] = []
+
+        def write(n: int) -> None:
+            local.db = dbs[n]
+            start.wait()
+            for i in range(25):
+                cid = str(1000 * (n + 1) + i)
+                results.append(forgejo_fixed_threads.add("forge.test", "o", "r", 7, [cid]))
+
+        threads = [threading.Thread(target=write, args=(n,)) for n in range(len(dbs))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert results == [1] * 100
+        local.db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="admin")
+        every = [str(1000 * (n + 1) + i) for n in range(len(dbs)) for i in range(25)]
+        assert forgejo_fixed_threads.load("forge.test", "o", "r", 7, every) == set(every)
+
+    async def test_human_review_comment_lines_come_from_position(self, app_db, forge):
+        comments = await self._provider().get_human_review_comments(_threads_pr(), "mira")
+        assert [(c.author, c.line) for c in comments] == [("ashe", 5)]
+
+    async def test_thread_id_for_comment_is_the_comment_id(self, app_db, forge):
+        provider = self._provider()
+        assert await provider.get_thread_id_for_comment("21", _threads_pr()) == "21"
+        assert await provider.get_thread_id_for_comment("99", _threads_pr()) is None

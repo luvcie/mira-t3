@@ -22,6 +22,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import httpx
 
 from mira.exceptions import ConfigError, ProviderError
+from mira.fork import forgejo_fixed_threads
 from mira.models import (
     BotThreadRecord,
     FileHistoryEntry,
@@ -54,6 +55,14 @@ def parse_pr_url(pr_url: str) -> tuple[str, str, int]:
             "https://forgejo.example.com/owner/repo/pulls/123"
         )
     return match.group("owner"), match.group("repo"), int(match.group("number"))
+
+
+def _comment_line(comment: dict[str, Any]) -> int:
+    """A review comment's line: ``position`` (new side) or ``original_position`` (old side)."""
+    try:
+        return int(comment.get("position") or comment.get("original_position") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _forgejo_web_base(api_url: str) -> str:
@@ -525,11 +534,28 @@ class ForgejoProvider(BaseProvider):
             for comment in comments:
                 yield (review, comment)
 
+    def _fixed_threads_instance(self) -> str | None:
+        """This Forgejo instance's key for Mira's fixed-thread record, if it has one."""
+        try:
+            return forgejo_fixed_threads.instance_id(self._api)
+        except ValueError as exc:
+            logger.warning("Not using Forgejo fixed-thread records: %s", exc)
+            return None
+
     async def get_all_bot_threads(
         self, pr_info: PRInfo, bot_login: str | None = None
     ) -> list[BotThreadRecord]:
+        """Mira's inline review comments, one thread per comment.
+
+        Forgejo has no reply threads, so each comment is its own thread and its
+        id is the thread id. A thread counts as resolved when someone resolved
+        the conversation in Forgejo's web UI (``resolver`` is set), or when
+        Mira's fix verification confirmed it fixed (see ``resolve_threads``).
+        A comment without a usable id still counts, under an id that can never
+        be recorded fixed, so it keeps blocking until it is resolved in the UI.
+        """
         bot_identities = {n for n in (await self._self_username(), bot_login) if n}
-        records: list[BotThreadRecord] = []
+        found: list[tuple[str | None, dict[str, Any], dict[str, Any]]] = []
 
         try:
             async for review, comment in self._iter_review_comments(pr_info):
@@ -541,20 +567,32 @@ class ForgejoProvider(BaseProvider):
                 if bot_identities and comment_user not in bot_identities:
                     continue
 
-                line = comment.get("new_position") or comment.get("line") or 0
-                records.append(
-                    BotThreadRecord(
-                        thread_id=str(review["id"]),
-                        path=comment.get("path") or "",
-                        line=int(line),
-                        body=comment.get("body") or "",
-                        is_resolved=bool(comment.get("resolved")),
-                        is_outdated=bool(review.get("stale")),
-                    )
+                found.append(
+                    (forgejo_fixed_threads.valid_comment_id(comment.get("id")), review, comment)
                 )
         except Exception as e:
             raise ProviderError(f"Failed to fetch PR reviews: {e}") from e
 
+        instance = self._fixed_threads_instance()
+        fixed = (
+            forgejo_fixed_threads.load(
+                instance, pr_info.owner, pr_info.repo, pr_info.number, [c for c, _, _ in found]
+            )
+            if instance
+            else set()
+        )
+        records: list[BotThreadRecord] = []
+        for n, (comment_id, review, comment) in enumerate(found):
+            records.append(
+                BotThreadRecord(
+                    thread_id=comment_id or f"no-id:{review.get('id')}:{n}",
+                    path=comment.get("path") or "",
+                    line=_comment_line(comment),
+                    body=comment.get("body") or "",
+                    is_resolved=bool(comment.get("resolver")) or comment_id in fixed,
+                    is_outdated=bool(review.get("stale")),
+                )
+            )
         return records
 
     async def get_unresolved_bot_threads(
@@ -568,9 +606,26 @@ class ForgejoProvider(BaseProvider):
         ]
 
     async def resolve_threads(self, pr_info: PRInfo, thread_ids: list[str]) -> int:
-        """Resolve review threads — no-op (Forgejo hasn't shipped comment resolution)."""
-        logger.debug("resolve_threads is a no-op for Forgejo (%d threads)", len(thread_ids))
-        return 0
+        """Mark threads resolved in Mira's own record.
+
+        Forgejo's API can't resolve a conversation (Gitea's
+        ``POST /pulls/comments/{id}/resolve`` answers 405 on Forgejo), so the
+        comment ids are saved in the app database instead, and
+        ``get_all_bot_threads`` treats them as resolved from then on, also after
+        a restart. The conversation itself stays open in Forgejo's web UI.
+        Only real comment ids are saved: a thread without one stays open.
+        """
+        instance = self._fixed_threads_instance()
+        if not instance:
+            return 0
+        saved = forgejo_fixed_threads.add(
+            instance, pr_info.owner, pr_info.repo, pr_info.number, thread_ids
+        )
+        if saved:
+            logger.info(
+                "Recorded %d Forgejo thread(s) on %s as resolved by Mira", saved, pr_info.url
+            )
+        return saved
 
     async def resolve_outdated_review_threads(self, pr_info: PRInfo) -> int:
         """Resolve outdated review threads — no-op for Forgejo."""
@@ -578,11 +633,11 @@ class ForgejoProvider(BaseProvider):
         return 0
 
     async def get_thread_id_for_comment(self, comment_node_id: str, pr_info: PRInfo) -> str | None:
-        """Look up the review thread for a comment by iterating reviews' comments."""
+        """The thread of a review comment: the comment's own id, if it is one."""
         try:
-            async for review, comment in self._iter_review_comments(pr_info):
+            async for _review, comment in self._iter_review_comments(pr_info):
                 if str(comment.get("id")) == comment_node_id:
-                    return str(review["id"])
+                    return comment_node_id
         except Exception:
             pass
 
@@ -604,11 +659,10 @@ class ForgejoProvider(BaseProvider):
                 if comment_user in bot_identities:
                     continue
 
-                line = comment.get("new_position") or comment.get("line") or 0
                 out.append(
                     HumanReviewComment(
                         path=comment.get("path") or "",
-                        line=int(line),
+                        line=_comment_line(comment),
                         body=comment.get("body") or "",
                         author=comment_user,
                     )

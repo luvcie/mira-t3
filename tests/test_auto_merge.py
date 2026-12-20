@@ -1418,3 +1418,180 @@ def test_merge_policy_routes_take_an_explicit_platform(
     assert (
         client.put(f"{github_only}?platform=forgejo", json={"method": "merge"}).status_code == 404
     )
+
+
+# ── Forgejo review threads: resolver and Mira-verified fixes ─────────────────
+# Forgejo can't resolve a conversation through its API, so Mira records the threads
+# its fix verification confirmed and the unresolved-thread gate counts those, and
+# conversations resolved in Forgejo's web UI ("resolver" set), as resolved.
+
+
+def _threads_forgejo_provider(comments: list[dict[str, Any]]) -> Any:
+    """A real ForgejoProvider whose review comments come from a list."""
+    from mira.providers.forgejo import ForgejoProvider
+
+    class _Provider(ForgejoProvider):
+        async def _self_username(self) -> str:
+            return "mira"
+
+        async def _iter_review_comments(self, pr_info: PRInfo) -> Any:
+            for comment in comments:
+                yield {"id": 500, "user": _MIRA_BOT}, comment
+
+        async def get_file_content(self, pr_info: PRInfo, path: str, ref: str) -> str:
+            return "fixed = True\n"
+
+    provider = _Provider("fj_test_token")
+    provider._api = _FJ_API
+    return provider
+
+
+def _fj_comment(comment_id: int, resolver: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A PullReviewComment as Forgejo 15 returns it: "resolver", no "resolved"."""
+    return {
+        "id": comment_id,
+        "body": f"Issue {comment_id}",
+        "path": "src/app.ts",
+        "position": 3,
+        "original_position": 0,
+        "resolver": resolver,
+        "user": _MIRA_BOT,
+    }
+
+
+@pytest.fixture
+def _app_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
+    from mira.dashboard import api
+    from mira.dashboard.db import AppDatabase
+
+    db = AppDatabase(url=str(tmp_path / "app.db"), admin_password="admin")
+    monkeypatch.setattr(api, "_app_db", db)
+    return db
+
+
+async def _verify(provider: Any, fixed: list[str]) -> tuple[int, int]:
+    """Run Mira's fix verification with an LLM that confirms only ``fixed``."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from mira.core.threads import resolve_verified_threads
+
+    llm = MagicMock()
+    llm.complete = AsyncMock(
+        return_value=json.dumps({"results": [{"id": i, "fixed": True} for i in fixed]})
+    )
+    pr_info = PRInfo(
+        title="",
+        description="",
+        base_branch="main",
+        head_branch="topic",
+        url="https://forge.example.test/octo-org/demo-app/pulls/7",
+        number=7,
+        owner="octo-org",
+        repo="demo-app",
+        head_sha="abc12345",
+        platform="forgejo",
+    )
+    checked, resolved, _remaining, _decisions = await resolve_verified_threads(
+        provider, llm, pr_info, "mira", dry_run=False
+    )
+    return checked, resolved
+
+
+@pytest.mark.asyncio
+async def test_forgejo_thread_resolved_in_the_web_ui_does_not_block(_app_db: Any) -> None:
+    api = _MockForgejoMergeApi()
+    provider = _threads_forgejo_provider([_fj_comment(11, resolver={"login": "octo-dev"})])
+    outcome = await _forgejo_merge(api, _fj_cfg(method="squash"), provider=provider)
+    assert (outcome.eligible, outcome.approved, outcome.merged) == (True, True, True)
+
+
+@pytest.mark.asyncio
+async def test_forgejo_unverified_thread_still_blocks(_app_db: Any) -> None:
+    api = _MockForgejoMergeApi()
+    provider = _threads_forgejo_provider([_fj_comment(11), _fj_comment(21)])
+    assert await _verify(provider, fixed=["11"]) == (2, 1)
+
+    outcome = await _forgejo_merge(api, provider=provider)
+    assert outcome.eligible is False
+    assert outcome.reason == "1 unresolved bot review thread(s)"
+    assert api.approved_payloads == []
+    assert api.merge_payloads == []
+
+
+@pytest.mark.asyncio
+async def test_forgejo_verified_fixed_threads_clear_the_gate_after_a_restart(
+    _app_db: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Any, caplog: Any
+) -> None:
+    from mira.dashboard import api as dashboard_api
+    from mira.dashboard.db import AppDatabase
+
+    comments = [_fj_comment(11), _fj_comment(21)]
+    with caplog.at_level("ERROR"):
+        assert await _verify(_threads_forgejo_provider(comments), fixed=["11", "21"]) == (2, 2)
+    assert "Failed to resolve" not in caplog.text
+
+    # Restart: a new database connection and a new provider before auto-merge runs.
+    _app_db.close()
+    monkeypatch.setattr(
+        dashboard_api, "_app_db", AppDatabase(url=str(tmp_path / "app.db"), admin_password="admin")
+    )
+    api = _MockForgejoMergeApi()
+    outcome = await _forgejo_merge(
+        api, _fj_cfg(method="squash"), provider=_threads_forgejo_provider(comments)
+    )
+    assert (outcome.eligible, outcome.approved, outcome.merged) == (True, True, True)
+
+
+@pytest.mark.asyncio
+async def test_github_unresolved_thread_ignores_forgejo_fixed_record(_app_db: Any) -> None:
+    from mira.fork import forgejo_fixed_threads
+
+    # The same owner/repo#number and thread id recorded as fixed on Forgejo.
+    instance = forgejo_fixed_threads.instance_id(_FJ_API)
+    assert forgejo_fixed_threads.add(instance, "octo-org", "demo-app", 7, ["123"]) == 1
+
+    api = _MockGitHubMergeApi()
+    outcome = await maybe_auto_merge(
+        cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
+        provider=_DummyProvider(unresolved=[{"id": "123"}]),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://github.com/octo-org/demo-app/pull/7",
+        head_sha="abc12345",
+        result=_clean_result(score=5),
+        bot_name="mira-bot",
+        transport=httpx.MockTransport(api.handler),
+    )
+    assert outcome.eligible is False
+    assert outcome.reason == "1 unresolved bot review thread(s)"
+
+
+def test_only_the_forgejo_provider_reads_the_fixed_threads_record() -> None:
+    import pathlib
+
+    import mira
+
+    src = pathlib.Path(mira.__file__).parent
+    users = sorted(
+        p.relative_to(src).as_posix()
+        for p in src.rglob("*.py")
+        if "forgejo_fixed_threads" in p.read_text(encoding="utf-8")
+        and p.name != "forgejo_fixed_threads.py"
+    )
+    assert users == ["providers/forgejo.py"]
+
+
+@pytest.mark.asyncio
+async def test_forgejo_bot_comment_without_an_id_still_blocks(_app_db: Any) -> None:
+    comment = _fj_comment(11)
+    comment["id"] = None
+    provider = _threads_forgejo_provider([comment])
+    checked, resolved = await _verify(provider, fixed=["no-id:500:0"])
+    assert (checked, resolved) == (1, 0)  # called fixed, but there is no id to record
+
+    api = _MockForgejoMergeApi()
+    outcome = await _forgejo_merge(api, provider=provider)
+    assert outcome.reason == "1 unresolved bot review thread(s)"
+    assert api.approved_payloads == []
+    assert api.merge_payloads == []
