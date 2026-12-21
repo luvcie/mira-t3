@@ -23,7 +23,9 @@ def _spawn(coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
     return task
 
 
-def start_background_tasks(app_auth: Any = None) -> list[asyncio.Task[Any]]:
+def start_background_tasks(
+    app_auth: Any = None, *, bot_name: str = "miracodeai"
+) -> list[asyncio.Task[Any]]:
     """Start fork-only startup jobs; the server cancels the returned tasks on shutdown."""
     from mira.config import load_config
     from mira.fork.stage_routing import is_t3_provider
@@ -36,9 +38,14 @@ def start_background_tasks(app_auth: Any = None) -> list[asyncio.Task[Any]]:
         return []
 
     from mira.fork.ci_wait_store import resume_pending_waits
+    from mira.fork.review_catchup import run_catchup_coordinator
 
     tasks: list[asyncio.Task[Any]] = [
-        _spawn(resume_pending_waits(app_auth), "Auto-merge CI wait resume")
+        _spawn(resume_pending_waits(app_auth), "Auto-merge CI wait resume"),
+        _spawn(
+            run_catchup_coordinator(app_auth, bot_name=bot_name),
+            "Missed PR catch-up coordinator",
+        ),
     ]
     if is_t3_provider(config.llm.provider):
         from mira.llm.t3code.provider import sweep_orphan_threads

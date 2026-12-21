@@ -573,6 +573,22 @@ async def dispatch_github_event(
             logger.info("PR paused via %s label", PAUSE_LABEL)
             on_skip(SkipReason.PAUSED)
             return "paused"
+        from mira.fork.review_catchup import enqueue_pending_review
+
+        pr_obj = payload.get("pull_request") or {}
+        enqueue_pending_review(
+            platform="github",
+            owner=owner,
+            repo=repo,
+            number=number,
+            pr_url=f"https://github.com/{owner}/{repo}/pull/{number}",
+            head_sha=str((pr_obj.get("head") or {}).get("sha") or ""),
+            head_branch=str((pr_obj.get("head") or {}).get("ref") or ""),
+            pr_title=str(pr_obj.get("title") or ""),
+            is_private=bool((payload.get("repository") or {}).get("private", False)),
+            bot_name=bot_name,
+            installation_id=int((payload.get("installation") or {}).get("id") or 0),
+        )
         background_tasks.add_task(handle_pull_request, payload, app_auth, bot_name, on_skip=on_skip)
         return "processing"
 

@@ -24,6 +24,13 @@ from mira.fork.reactions import (
     maybe_run_auto_merge,
     pr_reaction_ref,
 )
+from mira.fork.review_catchup import (
+    clear_pending_review,
+    ensure_pending_review,
+    is_t3_unreachable_error,
+    notify_pending_work,
+    should_defer_review_for_offline_t3,
+)
 from mira.fork.stage_routing import (
     build_stage_llms,
     create_stage_llm,
@@ -161,10 +168,29 @@ async def run_pr_review(
     repo_full = f"{owner}/{repo}"
     current_task = asyncio.current_task()
 
-    skip_globs = load_config().review.skip_branches
+    config_check = load_config()
+    skip_globs = config_check.review.skip_branches
     if head_branch and any(fnmatch.fnmatchcase(head_branch, g) for g in skip_globs):
         logger.info("Skipping %s: branch %s matches review.skip_branches", pr_url, head_branch)
+        clear_pending_review(platform, owner, repo, number, head_sha=head_sha)
         on_skip(SkipReason.SKIP_BRANCH)
+        return
+
+    if platform == "github" and await should_defer_review_for_offline_t3(config_check):
+        ensure_pending_review(
+            platform=platform,
+            owner=owner,
+            repo=repo,
+            number=number,
+            pr_url=pr_url,
+            head_sha=head_sha,
+            head_branch=head_branch,
+            pr_title=pr_title,
+            is_private=is_private,
+            bot_name=bot_name,
+        )
+        logger.info("T3 Code is offline; deferring review of %s until T3 Code comes online", pr_url)
+        notify_pending_work("t3_offline")
         return
 
     # Atomically claim the slot — skips duplicate deliveries for the same SHA
@@ -219,10 +245,30 @@ async def run_pr_review(
         review_tracker.complete(
             repo_full, number, head_sha=head_sha, t3_sessions=result.t3_sessions
         )
+        clear_pending_review(platform, owner, repo, number, head_sha=head_sha)
     except asyncio.CancelledError:
         logger.info("Review cancelled (superseded by newer commit) for %s", pr_url)
         raise
     except Exception as exc:
+        if platform == "github" and is_t3_unreachable_error(exc):
+            ensure_pending_review(
+                platform=platform,
+                owner=owner,
+                repo=repo,
+                number=number,
+                pr_url=pr_url,
+                head_sha=head_sha,
+                head_branch=head_branch,
+                pr_title=pr_title,
+                is_private=is_private,
+                bot_name=bot_name,
+            )
+            logger.warning(
+                "T3 Code became unreachable during review of %s; keeping queued for retry", pr_url
+            )
+            notify_pending_work("t3_offline")
+        else:
+            clear_pending_review(platform, owner, repo, number, head_sha=head_sha)
         if reactions is not None:
             await reactions.failed()
         review_tracker.fail(repo_full, number, str(exc), head_sha=head_sha)
