@@ -1400,6 +1400,56 @@ def test_thread_tag_config_is_trimmed_and_single_line() -> None:
         T3CodeConfig(thread_tag="x" * 65)
 
 
+@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+def test_thread_tag_rejects_unicode_line_separators(separator: str) -> None:
+    with pytest.raises(ValueError):
+        T3CodeConfig(thread_tag=f"mira{separator}review")
+
+
+@pytest.mark.asyncio
+async def test_provider_review_survives_token_resolution_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mira.llm.t3code import provider as t3_provider_mod
+
+    def _broken_resolve(t3: T3CodeConfig) -> str | None:
+        raise PermissionError("cleanup token file is unreadable")
+
+    monkeypatch.setattr(t3_provider_mod, "resolve_t3code_cleanup_token", _broken_resolve)
+    cfg = LLMConfig(
+        provider="t3code",
+        model="codex::gpt-6.2-sol",
+        t3code=T3CodeConfig(
+            endpoint="http://127.0.0.1:13773/mcp",
+            thread_cleanup="settle",
+            thread_tag="mira_review",
+        ),
+    )
+    mock = MockT3McpServer()
+    with caplog.at_level(logging.WARNING, logger=t3_provider_mod.logger.name):
+        out = await T3CodeProvider(cfg, transport=mock.transport()).complete(
+            [{"role": "user", "content": "hello"}], json_mode=False
+        )
+    assert out
+    assert mock.settled_threads == ["thread-1"]
+    assert any("Could not tag T3 Code thread" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_missing_token_warns_once_per_feature_across_values(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mira.llm.t3code import provider as t3_provider_mod
+
+    monkeypatch.setattr(t3_provider_mod, "_warned_missing_cleanup_token", set())
+    monkeypatch.delenv("MIRA_T3CODE_CLEANUP_TOKEN", raising=False)
+    with caplog.at_level(logging.WARNING, logger=t3_provider_mod.logger.name):
+        for tag in ("mira_review", "other_tag"):
+            await t3_provider_mod._tag_thread_with_config(T3CodeConfig(thread_tag=tag), "thread-1")
+    warnings = [r for r in caplog.records if "left untagged" in r.getMessage()]
+    assert len(warnings) == 1
+
+
 @pytest.mark.asyncio
 async def test_tag_thread_via_ws_sends_tag_set_command(monkeypatch: pytest.MonkeyPatch) -> None:
     import contextlib

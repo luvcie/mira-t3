@@ -209,7 +209,7 @@ class T3CodeConfig(BaseModel):
         tag = value.strip()
         if not tag:
             return None
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in tag):
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch in "\x85\u2028\u2029" for ch in tag):
             raise ValueError("t3code.thread_tag must be a single line of text")
         return tag
 

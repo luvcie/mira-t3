@@ -148,11 +148,11 @@ def active_thread_count(endpoint: str | None = None) -> int:
 _warned_missing_cleanup_token: set[str] = set()
 
 
-def _warn_missing_cleanup_token(t3: T3CodeConfig, feature: str, consequence: str) -> None:
-    """Warn once per feature that it needs a cleanup token but none is configured."""
-    if feature in _warned_missing_cleanup_token:
+def _warn_missing_cleanup_token(t3: T3CodeConfig, key: str, feature: str, consequence: str) -> None:
+    """Warn once per feature `key` that it needs a cleanup token but none is configured."""
+    if key in _warned_missing_cleanup_token:
         return
-    _warned_missing_cleanup_token.add(feature)
+    _warned_missing_cleanup_token.add(key)
     logger.warning(
         "%s but no T3 Code cleanup token is configured (set cleanup_token_file or %s), so %s",
         feature,
@@ -166,13 +166,13 @@ async def _tag_thread_with_config(t3: T3CodeConfig, thread_id: str) -> None:
     tag = t3.thread_tag
     if not tag:
         return
-    token = resolve_t3code_cleanup_token(t3)
-    if not token:
-        _warn_missing_cleanup_token(
-            t3, f"thread_tag is {tag!r}", "Mira's threads are left untagged"
-        )
-        return
     try:
+        token = resolve_t3code_cleanup_token(t3)
+        if not token:
+            _warn_missing_cleanup_token(
+                t3, "thread_tag", f"thread_tag is {tag!r}", "Mira's threads are left untagged"
+            )
+            return
         tagged = await tag_thread_via_ws(t3.endpoint, thread_id=thread_id, tag=tag, token=token)
     except Exception as exc:
         logger.warning("Could not tag T3 Code thread %s with %r: %s", thread_id, tag, exc)
@@ -217,6 +217,7 @@ async def _cleanup_thread_with_config(
         else:
             _warn_missing_cleanup_token(
                 t3,
+                "thread_cleanup",
                 f"thread_cleanup is {policy!r}",
                 "Mira settles or archives its threads instead of deleting them",
             )
