@@ -150,6 +150,54 @@ def enqueue_pending_review(
         logger.warning("Could not persist pending review for %s: %s", key, exc)
 
 
+def ensure_pending_review(
+    *,
+    platform: str,
+    owner: str,
+    repo: str,
+    number: int,
+    pr_url: str,
+    head_sha: str,
+    head_branch: str = "",
+    pr_title: str = "",
+    is_private: bool = False,
+    bot_name: str = "miracodeai",
+) -> None:
+    """Persist a pending review if missing, preserving any stored installation_id."""
+    if not (platform and owner and repo and number > 0 and pr_url):
+        return
+    key = pending_key(platform, owner, repo, number)
+    try:
+        with _store_lock:
+            entries = _load_json_setting(PENDING_REVIEWS_KEY)
+            existing = entries.get(key)
+            if isinstance(existing, dict):
+                if head_sha and existing.get("head_sha") != head_sha:
+                    existing["head_sha"] = head_sha
+                    existing["attempts"] = 0
+                    existing["queued_at"] = time.time()
+                    _write_json_setting(PENDING_REVIEWS_KEY, entries)
+                return
+            entries[key] = {
+                "platform": platform,
+                "owner": owner,
+                "repo": repo,
+                "number": int(number),
+                "pr_url": pr_url,
+                "head_sha": head_sha,
+                "head_branch": head_branch,
+                "pr_title": pr_title,
+                "is_private": bool(is_private),
+                "bot_name": bot_name,
+                "installation_id": 0,
+                "queued_at": time.time(),
+                "attempts": 0,
+            }
+            _write_json_setting(PENDING_REVIEWS_KEY, entries)
+    except Exception as exc:
+        logger.warning("Could not ensure pending review for %s: %s", key, exc)
+
+
 def clear_pending_review(
     platform: str,
     owner: str,
@@ -175,7 +223,7 @@ def clear_pending_review(
         logger.warning("Could not clear pending review for %s: %s", key, exc)
 
 
-def _increment_pending_attempt(key: str, *, expected_sha: str) -> None:
+def _increment_pending_attempt(key: str, *, expected_sha: str, new_sha: str = "") -> None:
     try:
         with _store_lock:
             entries = _load_json_setting(PENDING_REVIEWS_KEY)
@@ -185,6 +233,8 @@ def _increment_pending_attempt(key: str, *, expected_sha: str) -> None:
             if expected_sha and existing.get("head_sha") not in ("", expected_sha):
                 return
             existing["attempts"] = int(existing.get("attempts", 0)) + 1
+            if new_sha:
+                existing["head_sha"] = new_sha
             _write_json_setting(PENDING_REVIEWS_KEY, entries)
     except Exception as exc:
         logger.warning("Could not update attempt count for %s: %s", key, exc)
@@ -720,7 +770,7 @@ async def drain_pending_reviews(
                 notify_pending_work("t3_offline")
                 break
 
-            _increment_pending_attempt(key, expected_sha=stored_sha)
+            _increment_pending_attempt(key, expected_sha=stored_sha, new_sha=cur_sha)
             provider = create_provider("github", partial(app_auth.get_installation_token, inst_id))
             logger.info("Resuming pending review for %s (%s)", cur_url, cur_sha[:8] or "head")
             try:
@@ -739,11 +789,13 @@ async def drain_pending_reviews(
                 )
                 # If the repo was renamed, also clear the old key.
                 if (cur_owner, cur_repo) != (owner, repo):
-                    _drop_pending_key(key, expected_sha=stored_sha)
+                    _drop_pending_key(key, expected_sha=cur_sha or stored_sha)
                 drained += 1
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if (cur_owner, cur_repo) != (owner, repo) and not is_t3_unreachable_error(exc):
+                    _drop_pending_key(key, expected_sha=cur_sha or stored_sha)
                 logger.warning("Pending review resume failed for %s: %s", cur_url, exc)
     finally:
         if owns_client:

@@ -26,6 +26,7 @@ from mira.fork.reactions import (
 )
 from mira.fork.review_catchup import (
     clear_pending_review,
+    ensure_pending_review,
     is_t3_unreachable_error,
     notify_pending_work,
     should_defer_review_for_offline_t3,
@@ -175,7 +176,19 @@ async def run_pr_review(
         on_skip(SkipReason.SKIP_BRANCH)
         return
 
-    if await should_defer_review_for_offline_t3(config_check):
+    if platform == "github" and await should_defer_review_for_offline_t3(config_check):
+        ensure_pending_review(
+            platform=platform,
+            owner=owner,
+            repo=repo,
+            number=number,
+            pr_url=pr_url,
+            head_sha=head_sha,
+            head_branch=head_branch,
+            pr_title=pr_title,
+            is_private=is_private,
+            bot_name=bot_name,
+        )
         logger.info("T3 Code is offline; deferring review of %s until T3 Code comes online", pr_url)
         notify_pending_work("t3_offline")
         return
@@ -237,7 +250,19 @@ async def run_pr_review(
         logger.info("Review cancelled (superseded by newer commit) for %s", pr_url)
         raise
     except Exception as exc:
-        if is_t3_unreachable_error(exc):
+        if platform == "github" and is_t3_unreachable_error(exc):
+            ensure_pending_review(
+                platform=platform,
+                owner=owner,
+                repo=repo,
+                number=number,
+                pr_url=pr_url,
+                head_sha=head_sha,
+                head_branch=head_branch,
+                pr_title=pr_title,
+                is_private=is_private,
+                bot_name=bot_name,
+            )
             logger.warning(
                 "T3 Code became unreachable during review of %s; keeping queued for retry", pr_url
             )

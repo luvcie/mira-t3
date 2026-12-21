@@ -572,3 +572,122 @@ async def test_sleep_jump_watcher_triggers_only_on_wall_clock_jump(
         await rc._sleep_jump_watcher(check_interval=30.0, jump_threshold=60.0)
 
     assert wakes == ["wake"]
+
+
+@pytest.mark.asyncio
+async def test_drain_clears_non_renamed_pr_whose_head_sha_advanced_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = time.time()
+    db = _FakeDB()
+    monkeypatch.setattr(rc, "_db", lambda: db)
+    monkeypatch.setattr(rc, "should_defer_review_for_offline_t3", AsyncMock(return_value=False))
+
+    rc.enqueue_pending_review(
+        platform="github",
+        owner="luvcie",
+        repo="mira-t3",
+        number=42,
+        pr_url="https://github.com/luvcie/mira-t3/pull/42",
+        head_sha="sha-old",
+        installation_id=42,
+        now=now,
+    )
+
+    def gh_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/repos/luvcie/mira-t3/pulls/42":
+            return httpx.Response(
+                200,
+                json={
+                    "state": "open",
+                    "draft": False,
+                    "title": "PR 42",
+                    "body": "",
+                    "html_url": "https://github.com/luvcie/mira-t3/pull/42",
+                    "labels": [],
+                    "head": {"sha": "sha-new", "ref": "feat/advanced"},
+                    "base": {"repo": {"name": "mira-t3", "owner": {"login": "luvcie"}}},
+                },
+            )
+        return httpx.Response(404)
+
+    app_auth = MagicMock()
+    app_auth.get_installation_token = AsyncMock(return_value="tok")
+    app_auth.get_bot_identity = AsyncMock(return_value="lucyfactory-reviewer")
+
+    async def fake_run_pr_review(provider, owner, repo, number, pr_url, *args, **kwargs):
+        rc.clear_pending_review("github", owner, repo, number, head_sha=kwargs.get("head_sha", ""))
+
+    cfg = MiraConfig(review=ReviewConfig(review_drafts=False))
+    with (
+        patch("mira.config.load_config", return_value=cfg),
+        patch("mira.platforms.handlers.run_pr_review", side_effect=fake_run_pr_review),
+        patch("mira.providers.create_provider", return_value=MagicMock()),
+        patch("mira.core.review_status.tracker.get_active", return_value=[]),
+    ):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(gh_handler)) as client:
+            count = await rc.drain_pending_reviews(app_auth, client=client, now=now)
+
+    assert count == 1
+    assert rc.load_pending_reviews() == {}
+
+
+@pytest.mark.asyncio
+async def test_run_pr_review_enqueues_untracked_github_pr_and_never_defers_non_github(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = _FakeDB()
+    monkeypatch.setattr(rc, "_db", lambda: db)
+    notified: list[str] = []
+    cfg = MiraConfig(llm=LLMConfig(provider="t3code", model="antigravity::gemini-4-neon"))
+
+    # Untracked GitHub review (e.g. triggered via @bot review) must be enqueued before deferring.
+    with (
+        patch("mira.platforms.handlers.load_config", return_value=cfg),
+        patch(
+            "mira.platforms.handlers.should_defer_review_for_offline_t3",
+            AsyncMock(return_value=True),
+        ),
+        patch("mira.platforms.handlers.notify_pending_work", side_effect=notified.append),
+        patch("mira.platforms.handlers.ReviewEngine") as engine_cls,
+    ):
+        await run_pr_review(
+            MagicMock(),
+            "luvcie",
+            "mira-t3",
+            101,
+            "https://github.com/luvcie/mira-t3/pull/101",
+            False,
+            "mira-bot",
+            platform="github",
+            head_sha="sha-101",
+            head_branch="feat/cmd",
+        )
+
+    engine_cls.assert_not_called()
+    assert notified == ["t3_offline"]
+    assert rc.pending_key("github", "luvcie", "mira-t3", 101) in rc.load_pending_reviews()
+
+    # Non-GitHub platform (e.g. GitLab) must NOT be silently dropped by GitHub-only deferral.
+    with (
+        patch("mira.platforms.handlers.load_config", return_value=cfg),
+        patch(
+            "mira.platforms.handlers.should_defer_review_for_offline_t3",
+            AsyncMock(return_value=True),
+        ),
+        patch("mira.platforms.handlers.review_tracker.try_start", return_value=False) as try_start,
+    ):
+        await run_pr_review(
+            MagicMock(),
+            "luvcie",
+            "gl-repo",
+            7,
+            "https://gitlab.com/luvcie/gl-repo/-/merge_requests/7",
+            False,
+            "mira-bot",
+            platform="gitlab",
+            head_sha="sha-gl",
+            head_branch="feat/gl",
+        )
+
+    try_start.assert_called_once()
