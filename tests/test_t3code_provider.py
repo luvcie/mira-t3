@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -1192,6 +1193,60 @@ class TestRoutingProfilesAndStaleCancellation:
         )
         assert deleted == []
         assert mock_ok.settled_threads == ["thread-1"]
+
+    async def test_cleanup_warns_once_without_cleanup_token(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from mira.llm.t3code import provider as t3_provider_mod
+
+        monkeypatch.setattr(t3_provider_mod, "_warned_missing_cleanup_token", False)
+        monkeypatch.delenv("MIRA_T3CODE_CLEANUP_TOKEN", raising=False)
+        mock = MockT3McpServer()
+        cfg = LLMConfig(
+            provider="t3code",
+            model="codex::gpt-6.2-sol",
+            t3code=T3CodeConfig(endpoint="http://127.0.0.1:13773/mcp", thread_cleanup="delete_all"),
+        )
+        provider = T3CodeProvider(cfg, transport=mock.transport())
+        with caplog.at_level(logging.WARNING, logger=t3_provider_mod.logger.name):
+            await provider.complete([{"role": "user", "content": "hello"}], json_mode=False)
+            await provider.complete([{"role": "user", "content": "hello"}], json_mode=False)
+        warnings = [r for r in caplog.records if "no T3 Code cleanup token" in r.getMessage()]
+        assert len(warnings) == 1
+        assert mock.settled_threads == ["thread-1", "thread-2"]
+
+    async def test_cleanup_warns_when_delete_is_refused(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from mira.llm.t3code import provider as t3_provider_mod
+
+        async def _refuse_delete(
+            endpoint: str, *, thread_id: str, token: str, timeout: float = 15.0
+        ) -> bool:
+            return False
+
+        monkeypatch.setattr(t3_provider_mod, "delete_thread_via_ws", _refuse_delete)
+        cleanup_file = tmp_path / "cleanup.token"
+        cleanup_file.write_text("cleanup-tok\n", encoding="utf-8")
+        mock = MockT3McpServer()
+        cfg = LLMConfig(
+            provider="t3code",
+            model="codex::gpt-6.2-sol",
+            t3code=T3CodeConfig(
+                endpoint="http://127.0.0.1:13773/mcp",
+                cleanup_token_file=str(cleanup_file),
+                thread_cleanup="delete_all",
+            ),
+        )
+        with caplog.at_level(logging.WARNING, logger=t3_provider_mod.logger.name):
+            await T3CodeProvider(cfg, transport=mock.transport()).complete(
+                [{"role": "user", "content": "hello"}], json_mode=False
+            )
+        assert any("refused to delete thread thread-1" in r.getMessage() for r in caplog.records)
+        assert mock.settled_threads == ["thread-1"]
 
     async def test_cleanup_live_threads_interrupts_and_deletes_on_shutdown(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
