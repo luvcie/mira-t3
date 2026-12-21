@@ -188,6 +188,9 @@ class T3CodeConfig(BaseModel):
     settle_threads: bool = True
     thread_cleanup: Literal["settle", "archive", "delete_cruft", "delete_all"] = "delete_all"
     title_prefix: str = "Mira Review"
+    # Optional tag set on every Mira thread over WS `thread.tag.set` (needs the cleanup
+    # token), so T3 Code clients can hide them and their notifications by tag.
+    thread_tag: str | None = Field(default=None, max_length=64)
     max_prompt_chars: int = Field(default=115_000, ge=2_000, le=T3_MAX_MESSAGE_CHARS)
     routing: dict[str, T3CodeTargetRoute] = Field(default_factory=dict)
     fallback: T3CodeFallbackConfig = Field(default_factory=T3CodeFallbackConfig)
@@ -197,6 +200,18 @@ class T3CodeConfig(BaseModel):
     @classmethod
     def _validate_endpoint(cls, value: str) -> str:
         return normalize_t3_endpoint(value)
+
+    @field_validator("thread_tag")
+    @classmethod
+    def _validate_thread_tag(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        tag = value.strip()
+        if not tag:
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in tag):
+            raise ValueError("t3code.thread_tag must be a single line of text")
+        return tag
 
     @field_validator("routing")
     @classmethod

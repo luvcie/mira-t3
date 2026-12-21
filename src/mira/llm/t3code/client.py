@@ -630,6 +630,54 @@ async def delete_thread_via_ws(
     the `mcp-client` OAuth token, which T3 Code intentionally isolates from `/ws`).
     Returns True when T3 Code confirms `Exit/Success`, False otherwise.
     """
+    return await _dispatch_thread_command_via_ws(
+        endpoint,
+        {
+            "type": "thread.delete",
+            "commandId": f"mira-del-{uuid.uuid4().hex}",
+            "threadId": thread_id,
+        },
+        token=token,
+        timeout=timeout,
+    )
+
+
+async def tag_thread_via_ws(
+    endpoint: str,
+    *,
+    thread_id: str,
+    tag: str,
+    token: str,
+    timeout: float = 15.0,
+) -> bool:
+    """Tag a Mira-created T3 Code thread via T3 Code's WS `thread.tag.set` command.
+
+    T3 Code clients can hide tagged threads (`hideTaggedThreads` with `hiddenThreadTags`),
+    which also keeps their notifications quiet. Uses the same session token as deletion.
+    Returns True when T3 Code confirms `Exit/Success`, False otherwise.
+    """
+    return await _dispatch_thread_command_via_ws(
+        endpoint,
+        {
+            "type": "thread.tag.set",
+            "commandId": f"mira-tag-{uuid.uuid4().hex}",
+            "threadId": thread_id,
+            "tag": tag,
+            "tagged": True,
+        },
+        token=token,
+        timeout=timeout,
+    )
+
+
+async def _dispatch_thread_command_via_ws(
+    endpoint: str,
+    command: dict[str, Any],
+    *,
+    token: str,
+    timeout: float,
+) -> bool:
+    """Send one orchestration command over T3 Code's `/ws` and report whether it succeeded."""
     try:
         import websockets
     except ImportError:
@@ -664,11 +712,7 @@ async def delete_thread_via_ws(
         "_tag": "Request",
         "id": req_id,
         "tag": "orchestration.dispatchCommand",
-        "payload": {
-            "type": "thread.delete",
-            "commandId": f"mira-del-{uuid.uuid4().hex}",
-            "threadId": thread_id,
-        },
+        "payload": command,
         "headers": [],
     }
     deadline = time.monotonic() + timeout
