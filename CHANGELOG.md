@@ -14,6 +14,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- T3 Code thread cleanup now logs a warning when `thread_cleanup` asks for deletes but no cleanup token is configured (once per process), and when T3 Code refuses or fails a delete. Mira still falls back to settling or archiving the thread, but no longer does so silently.
 - The GitHub webhook dispatcher accepts any scheduler exposing `add_task` (the `TaskScheduler` protocol) instead of requiring FastAPI's `BackgroundTasks`, and the HMAC check is exported as `verify_signature` so other entry points can validate deliveries the same way. `_verify_signature` remains as an alias.
 
 ### Security

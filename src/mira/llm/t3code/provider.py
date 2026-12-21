@@ -140,6 +140,24 @@ def active_thread_count(endpoint: str | None = None) -> int:
     return _active_threads.get(endpoint, 0)
 
 
+_warned_missing_cleanup_token = False
+
+
+def _warn_missing_cleanup_token(t3: T3CodeConfig, policy: str) -> None:
+    """Warn once that `thread_cleanup` wants deletes but no cleanup token is configured."""
+    global _warned_missing_cleanup_token
+    if _warned_missing_cleanup_token:
+        return
+    _warned_missing_cleanup_token = True
+    logger.warning(
+        "thread_cleanup is %r but no T3 Code cleanup token is configured "
+        "(set cleanup_token_file or %s), so Mira settles or archives its threads "
+        "instead of deleting them",
+        policy,
+        t3.cleanup_token_env or "MIRA_T3CODE_CLEANUP_TOKEN",
+    )
+
+
 async def _cleanup_thread_with_config(
     client: T3CodeMcpClient,
     t3: T3CodeConfig,
@@ -156,12 +174,25 @@ async def _cleanup_thread_with_config(
     if wants_delete:
         cleanup_tok = resolve_t3code_cleanup_token(t3)
         if cleanup_tok:
-            with suppress(Exception):
+            try:
                 deleted = await delete_thread_via_ws(
                     t3.endpoint, thread_id=thread_id, token=cleanup_tok
                 )
+            except Exception as exc:
+                logger.warning(
+                    "Could not delete T3 Code thread %s, settling or archiving it instead: %s",
+                    thread_id,
+                    exc,
+                )
+            else:
                 if deleted:
                     return
+                logger.warning(
+                    "T3 Code refused to delete thread %s, settling or archiving it instead",
+                    thread_id,
+                )
+        else:
+            _warn_missing_cleanup_token(t3, policy)
 
     if policy == "settle" and not failed:
         action = "settle"
