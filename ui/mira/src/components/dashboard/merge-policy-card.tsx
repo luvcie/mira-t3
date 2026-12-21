@@ -22,6 +22,7 @@ const METHODS: { value: MergeMethod; label: string; hint: string }[] = [
     label: "Inherit",
     hint: "auto_merge.method from mira.yaml",
   },
+  { value: "repo", label: "Repo default", hint: "the forge's own merge setting" },
   { value: "auto", label: "Auto", hint: "squash only after review fix rounds" },
   { value: "merge", label: "Merge commit", hint: "keep every commit" },
   { value: "squash", label: "Squash", hint: "one commit per PR" },

@@ -203,7 +203,7 @@ index:
 #     - owner/repo             # GitHub
 #     - forgejo:owner/repo     # Forgejo
 #   allowed_authors: []  # optional login allowlist, "forgejo:login" on Forgejo (empty = any non-fork author)
-#   method: merge  # merge | squash | rebase | auto (squash only after review fix rounds)
+#   method: repo  # repo (the forge's own setting) | merge | squash | rebase | auto (squash only after review fix rounds)
 #   approve: true
 #   approve_message: "Auto-approved by [Mira](https://miracode.ai/) ({model}, confidence {score}/5, 0 issues found)."
 #   merge: true

@@ -21,7 +21,7 @@ _LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 
 class MergePolicy(BaseModel):
     # "inherit" uses auto_merge.method from mira.yaml.
-    method: Literal["inherit", "merge", "squash", "rebase", "auto"] = "inherit"
+    method: Literal["inherit", "repo", "merge", "squash", "rebase", "auto"] = "inherit"
     keep_commits_for: list[str] = Field(default_factory=list)
 
     @field_validator("keep_commits_for")

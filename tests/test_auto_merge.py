@@ -82,7 +82,19 @@ class _MockGitHubMergeApi:
         commit_statuses: list[dict[str, Any]] | None = None,
         approve_status: int = 200,
         merge_status: int = 200,
+        repo_settings: dict[str, Any] | None = None,
+        repo_status: int = 200,
     ) -> None:
+        self.repo_settings = (
+            repo_settings
+            if repo_settings is not None
+            else {
+                "allow_merge_commit": True,
+                "allow_squash_merge": True,
+                "allow_rebase_merge": True,
+            }
+        )
+        self.repo_status = repo_status
         self.pr: dict[str, Any] = {
             "state": "open",
             "draft": False,
@@ -119,6 +131,8 @@ class _MockGitHubMergeApi:
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         method = request.method
+        if method == "GET" and path == "/repos/octo-org/demo-app":
+            return httpx.Response(self.repo_status, json=self.repo_settings)
         if method == "GET" and path == "/repos/octo-org/demo-app/pulls/7":
             return httpx.Response(200, json=self.pr)
         if method == "GET" and path == "/repos/octo-org/demo-app/pulls/7/files":
@@ -632,6 +646,8 @@ async def test_auto_method_squashes_only_after_fix_rounds(
         # The repo method overrides mira.yaml (which says squash in this test).
         ({"method": "rebase"}, ["luvcie"], "rebase"),
         ({}, ["luvcie"], "squash"),
+        # The repo's own setting overrides mira.yaml too (merge commits are allowed here).
+        ({"method": "repo"}, ["luvcie"], "merge"),
     ],
 )
 async def test_repo_merge_policy_picks_the_method(
@@ -648,6 +664,42 @@ async def test_repo_merge_policy_picks_the_method(
     api = _MockGitHubMergeApi(commit_authors=authors)
     outcome = await maybe_auto_merge(
         cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"], method="squash"),
+        provider=_DummyProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://github.com/octo-org/demo-app/pull/7",
+        head_sha="abc12345",
+        result=_clean_result(score=5),
+        bot_name="mira-bot",
+        transport=httpx.MockTransport(api.handler),
+    )
+    assert outcome.merged is True
+    assert api.merge_payloads[0]["merge_method"] == expected_method
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("repo_settings", "repo_status", "expected_method"),
+    [
+        ({"allow_merge_commit": True, "allow_squash_merge": True}, 200, "merge"),
+        ({"allow_merge_commit": False, "allow_squash_merge": True}, 200, "squash"),
+        (
+            {"allow_merge_commit": False, "allow_squash_merge": False, "allow_rebase_merge": True},
+            200,
+            "rebase",
+        ),
+        # The allow_* fields are missing without push access: a merge commit, as before.
+        ({"full_name": "octo-org/demo-app"}, 200, "merge"),
+        ({"message": "boom"}, 500, "merge"),
+    ],
+)
+async def test_github_repo_method_follows_the_allowed_methods(
+    repo_settings: dict[str, Any], repo_status: int, expected_method: str
+) -> None:
+    api = _MockGitHubMergeApi(repo_settings=repo_settings, repo_status=repo_status)
+    outcome = await maybe_auto_merge(
+        cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
         provider=_DummyProvider(),
         owner="octo-org",
         repo="demo-app",
@@ -749,7 +801,13 @@ class _MockForgejoMergeApi:
         statuses: list[dict[str, Any]] | None = None,
         approve_status: int = 200,
         merge_status: int = 200,
+        repo_settings: dict[str, Any] | None = None,
+        repo_status: int = 200,
     ) -> None:
+        self.repo_settings = (
+            repo_settings if repo_settings is not None else {"default_merge_style": "merge"}
+        )
+        self.repo_status = repo_status
         self.pr: dict[str, Any] = {
             "state": "open",
             "draft": False,
@@ -796,6 +854,8 @@ class _MockForgejoMergeApi:
         self.requests.append(request)
         path = request.url.path
         method = request.method
+        if method == "GET" and path == _FJ_REPO:
+            return httpx.Response(self.repo_status, json=self.repo_settings)
         if method == "GET" and path == f"{_FJ_REPO}/pulls/7":
             return httpx.Response(200, json=self.pr)
         if method == "GET" and path == f"{_FJ_REPO}/pulls/7/files":
@@ -1311,6 +1371,61 @@ async def test_forgejo_repo_merge_policy_keeps_a_teammates_commits(
     )
     api = _MockForgejoMergeApi(commits=["c1", "abc12345"], commit_authors=["luvcie", "pablo-x"])
     outcome = await _forgejo_merge(api)
+    assert outcome.merged is True
+    assert api.merge_payloads[0]["Do"] == "merge"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("repo_settings", "repo_status", "expected_method"),
+    [
+        ({"default_merge_style": "rebase"}, 200, "rebase"),
+        ({"default_merge_style": "rebase-merge"}, 200, "rebase-merge"),
+        ({"default_merge_style": "squash"}, 200, "squash"),
+        ({"default_merge_style": "fast-forward-only"}, 200, "fast-forward-only"),
+        ({"default_merge_style": "merge"}, 200, "merge"),
+        # Nothing Mira can send, or settings it can't read: a merge commit, as before.
+        ({"default_merge_style": "manually-merged"}, 200, "merge"),
+        ({}, 200, "merge"),
+        ({"message": "boom"}, 500, "merge"),
+    ],
+)
+async def test_forgejo_repo_method_follows_the_default_merge_style(
+    repo_settings: dict[str, Any], repo_status: int, expected_method: str
+) -> None:
+    api = _MockForgejoMergeApi(repo_settings=repo_settings, repo_status=repo_status)
+    outcome = await _forgejo_merge(api)
+    assert outcome.merged is True
+    assert api.merge_payloads[0]["Do"] == expected_method
+    assert ("MergeTitleField" in api.merge_payloads[0]) is (expected_method == "squash")
+
+
+@pytest.mark.asyncio
+async def test_forgejo_explicit_method_ignores_the_repo_default() -> None:
+    api = _MockForgejoMergeApi(repo_settings={"default_merge_style": "rebase"})
+    outcome = await _forgejo_merge(api, _fj_cfg(method="merge"))
+    assert outcome.merged is True
+    assert api.merge_payloads[0]["Do"] == "merge"
+    assert not any(r.url.path == _FJ_REPO for r in api.requests)
+
+
+@pytest.mark.asyncio
+async def test_forgejo_repo_default_squash_keeps_a_teammates_commits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mira.fork import merge_policy
+
+    monkeypatch.setattr(
+        merge_policy,
+        "load_policy",
+        lambda *_: merge_policy.MergePolicy(method="repo", keep_commits_for=["pablo-x"]),
+    )
+    api = _MockForgejoMergeApi(
+        commits=["c1", "abc12345"],
+        commit_authors=["luvcie", "pablo-x"],
+        repo_settings={"default_merge_style": "squash"},
+    )
+    outcome = await _forgejo_merge(api, _fj_cfg(method="rebase"))
     assert outcome.merged is True
     assert api.merge_payloads[0]["Do"] == "merge"
 
