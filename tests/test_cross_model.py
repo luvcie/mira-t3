@@ -591,3 +591,196 @@ def test_codex_rollout_fallback_merges_windows_across_files(tmp_path: Path) -> N
     assert _read_codex_rollout_fallback(tmp_path) == BucketUsage(
         weekly_percent=70.0, five_hour_percent=20.0
     )
+
+
+def _all_stage_usage_first_config() -> T3CodeCrossModelConfig:
+    return T3CodeCrossModelConfig(
+        enabled=True,
+        stages=[
+            "review",
+            "security",
+            "verification",
+            "summary",
+            "dependency",
+            "indexing",
+            "chat",
+        ],
+        max_usage_percent=85.0,
+        max_usage_gap=20.0,
+        candidates=[
+            T3CodeCrossModelCandidate(
+                provider="antigravity",
+                model="gemini-4-neon",
+                reasoning_effort="medium",
+                usage_bucket="agy.gemini",
+            ),
+            T3CodeCrossModelCandidate(
+                provider="antigravity",
+                model="claude-opus-5-5",
+                reasoning_effort="medium",
+                usage_bucket="agy.claude",
+            ),
+            T3CodeCrossModelCandidate(
+                provider="codex",
+                model="gpt-6.3-astra",
+                reasoning_effort="high",
+                usage_bucket="codex",
+            ),
+            T3CodeCrossModelCandidate(
+                provider="cursor",
+                model="grok-4.7",
+                usage_bucket="grok",
+            ),
+        ],
+        light_candidates=[
+            T3CodeCrossModelCandidate(
+                provider="antigravity",
+                model="gemini-4-hydrogen",
+                reasoning_effort="low",
+                usage_bucket="agy.gemini",
+            ),
+            T3CodeCrossModelCandidate(
+                provider="antigravity",
+                model="claude-sonnet-5-5",
+                reasoning_effort="low",
+                usage_bucket="agy.claude",
+            ),
+            T3CodeCrossModelCandidate(
+                provider="codex",
+                model="gpt-6-luna",
+                reasoning_effort="low",
+                usage_bucket="codex",
+            ),
+            T3CodeCrossModelCandidate(
+                provider="cursor",
+                model="grok-4.7",
+                usage_bucket="grok",
+            ),
+        ],
+    )
+
+
+def test_usage_first_routes_all_stages_for_external_and_local_prs() -> None:
+    cfg = _all_stage_usage_first_config()
+    usage = {
+        "agy.gemini": BucketUsage(weekly_percent=2.0, five_hour_percent=5.0),
+        "agy.claude": BucketUsage(weekly_percent=6.0, five_hour_percent=0.0),
+        "grok": BucketUsage(weekly_percent=45.0),
+        "codex": BucketUsage(weekly_percent=75.0, five_hour_percent=73.0),
+    }
+
+    # External / teammate PR (no local authoring thread): never burns high-usage codex/grok.
+    ext = select_cross_model_targets(cfg, authoring=AuthoringContext(), usage=usage)
+    assert ext["review"].to_model_spec() == "antigravity::gemini-4-neon"
+    assert ext["security"].to_model_spec() == "antigravity::claude-opus-5-5"
+    assert ext["verification"].to_model_spec() == "antigravity::claude-opus-5-5"
+    assert ext["indexing"].to_model_spec() == "antigravity::gemini-4-hydrogen"
+    assert ext["summary"].to_model_spec() == "antigravity::gemini-4-hydrogen"
+    assert ext["dependency"].to_model_spec() == "antigravity::gemini-4-hydrogen"
+    assert ext["chat"].to_model_spec() == "antigravity::gemini-4-neon"
+
+    # Local Gemini PR: avoids Gemini inside the low-usage band without jumping to grok/codex.
+    gem_pr = select_cross_model_targets(
+        cfg,
+        authoring=AuthoringContext(
+            primary_families=frozenset({"gemini"}),
+            all_families=frozenset({"gemini"}),
+        ),
+        usage=usage,
+    )
+    assert gem_pr["review"].to_model_spec() == "antigravity::claude-opus-5-5"
+    assert gem_pr["security"].to_model_spec() == "antigravity::claude-opus-5-5"
+    assert gem_pr["verification"].to_model_spec() == "antigravity::claude-opus-5-5"
+    # Non-adversarial utility stages still use lowest usage.
+    assert gem_pr["indexing"].to_model_spec() == "antigravity::gemini-4-hydrogen"
+    assert gem_pr["summary"].to_model_spec() == "antigravity::gemini-4-hydrogen"
+
+    # Local Gemini + Claude PR: usage beats cross-model when every other family is far busier.
+    both_pr = select_cross_model_targets(
+        cfg,
+        authoring=AuthoringContext(
+            primary_families=frozenset({"gemini"}),
+            all_families=frozenset({"gemini", "claude"}),
+        ),
+        usage=usage,
+    )
+    assert both_pr["review"].to_model_spec() == "antigravity::claude-opus-5-5"
+
+
+def test_sort_percent_protects_five_hour_burst_window() -> None:
+    cfg = _all_stage_usage_first_config()
+    usage = {
+        "agy.gemini": BucketUsage(weekly_percent=5.0, five_hour_percent=80.0),
+        "agy.claude": BucketUsage(weekly_percent=10.0, five_hour_percent=0.0),
+        "codex": BucketUsage(weekly_percent=75.0, five_hour_percent=73.0),
+    }
+    sel = select_cross_model_targets(cfg, authoring=AuthoringContext(), usage=usage)
+    assert sel["review"].to_model_spec() == "antigravity::claude-opus-5-5"
+    assert sel["indexing"].to_model_spec() == "antigravity::claude-sonnet-5-5"
+
+
+def test_build_stage_llms_applies_dynamic_overrides_without_static_routes() -> None:
+    from mira.config import MiraConfig
+    from mira.fork.stage_routing import build_stage_llms
+
+    cfg = MiraConfig(llm=LLMConfig(provider="t3code", model="antigravity::gemini-4-neon"))
+    overrides = {
+        "review": T3CodeCrossModelCandidate(provider="antigravity", model="gemini-4-neon"),
+        "security": T3CodeCrossModelCandidate(provider="antigravity", model="claude-opus-5-5"),
+        "verification": T3CodeCrossModelCandidate(provider="antigravity", model="claude-opus-5-5"),
+        "summary": T3CodeCrossModelCandidate(provider="antigravity", model="gemini-4-hydrogen"),
+        "dependency": T3CodeCrossModelCandidate(provider="antigravity", model="gemini-4-hydrogen"),
+        "indexing": T3CodeCrossModelCandidate(provider="antigravity", model="gemini-4-hydrogen"),
+    }
+    built = build_stage_llms(
+        cfg,
+        create_llm=lambda llm_cfg: llm_cfg,
+        llm_config_for=lambda stage, base: base.model_copy(update={"t3code_purpose": stage}),
+        stage_overrides=overrides,
+    )
+    assert built["llm"].model == "antigravity::gemini-4-neon"
+    assert built["security_llm"].model == "antigravity::claude-opus-5-5"
+    assert built["verification_llm"].model == "antigravity::claude-opus-5-5"
+    assert built["verification_llm"].t3code_purpose == "verification"
+    assert built["summary_llm"].model == "antigravity::gemini-4-hydrogen"
+    assert built["dependency_llm"].model == "antigravity::gemini-4-hydrogen"
+    assert built["indexing_llm"].model == "antigravity::gemini-4-hydrogen"
+
+
+@pytest.mark.asyncio
+async def test_create_stage_llm_routes_standalone_stages_by_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mira.config import MiraConfig
+    from mira.fork.stage_routing import create_stage_llm
+    from mira.llm.t3code import cross_model as cm_mod
+
+    async def fake_probe(_buckets, **_kwargs):
+        return {
+            "agy.gemini": BucketUsage(weekly_percent=70.0),
+            "agy.claude": BucketUsage(weekly_percent=4.0),
+            "codex": BucketUsage(weekly_percent=75.0),
+        }
+
+    monkeypatch.setattr(cm_mod, "probe_buckets", fake_probe)
+    cfg = MiraConfig(
+        llm=LLMConfig(
+            provider="t3code",
+            model="antigravity::gemini-4-neon",
+            t3code={"cross_model": _all_stage_usage_first_config()},
+        )
+    )
+    idx_cfg = await create_stage_llm(
+        cfg,
+        "indexing",
+        create_llm=lambda c: c,
+        llm_config_for=lambda stage, base: base.model_copy(update={"t3code_purpose": stage}),
+    )
+    chat_cfg = await create_stage_llm(
+        cfg,
+        "chat",
+        create_llm=lambda c: c,
+        llm_config_for=lambda stage, base: base.model_copy(update={"t3code_purpose": stage}),
+    )
+    assert idx_cfg.model == "antigravity::claude-sonnet-5-5"
+    assert chat_cfg.model == "antigravity::claude-opus-5-5"

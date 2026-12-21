@@ -26,6 +26,7 @@ from mira.fork.reactions import (
 )
 from mira.fork.stage_routing import (
     build_stage_llms,
+    create_stage_llm,
     has_stage_route,
     prepare_review_stage_llms,
 )
@@ -443,10 +444,12 @@ async def run_pr_command(
             platform=platform,
         )
     else:
-        chat_llm = (
-            create_llm(llm_config_for("chat", config.llm))
-            if has_stage_route(config, "chat")
-            else llm
+        chat_llm = await create_stage_llm(
+            config,
+            "chat",
+            create_llm=create_llm,
+            llm_config_for=llm_config_for,
+            fallback_llm=None if has_stage_route(config, "chat") else llm,
         )
         prompt_question = (
             "Explain the purpose, architecture, key changes, and potential risks of this pull request."
@@ -501,7 +504,12 @@ async def run_thread_reply(
         user_id=user_id,
     ):
         return
-    llm = create_llm(llm_config_for("indexing", config.llm))
+    llm = await create_stage_llm(
+        config,
+        "indexing",
+        create_llm=create_llm,
+        llm_config_for=llm_config_for,
+    )
     prompt = _THREAD_REPLY_TEMPLATE.render(
         user_reply=human_reply or "(empty)",
         original_suggestion=original_suggestion,
@@ -674,7 +682,12 @@ async def run_pr_merged_learning(
                 config = load_config()
                 from mira.dashboard.models_config import llm_config_for
 
-                indexing_llm = create_llm(llm_config_for("indexing", config.llm))
+                indexing_llm = await create_stage_llm(
+                    config,
+                    "indexing",
+                    create_llm=create_llm,
+                    llm_config_for=llm_config_for,
+                )
                 llm_rules = await synthesize_from_human_reviews(
                     store, indexing_llm, include_author_metadata=config.llm.include_author_metadata
                 )

@@ -41,8 +41,14 @@ async def run_incremental_index(
     app_db = _get_app_db()
     config = load_config()
     from mira.dashboard.models_config import llm_config_for
+    from mira.fork.stage_routing import create_stage_llm
 
-    llm = create_llm(llm_config_for("indexing", config.llm))
+    llm = await create_stage_llm(
+        config,
+        "indexing",
+        create_llm=create_llm,
+        llm_config_for=llm_config_for,
+    )
     store = IndexStore.open(owner, repo, platform=platform, allow_fallback=False)
 
     try:

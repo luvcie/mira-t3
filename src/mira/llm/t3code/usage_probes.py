@@ -99,14 +99,11 @@ class BucketUsage:
 
     @property
     def sort_percent(self) -> float:
-        """Primary sort key: weekly usage first, falling back to 5h usage."""
+        """Primary sort key: higher of 5h and weekly usage so neither window burns out."""
         if self.unavailable:
             return 100.0
-        if self.weekly_percent is not None:
-            return self.weekly_percent
-        if self.five_hour_percent is not None:
-            return self.five_hour_percent
-        return 0.0
+        pct = self.max_percent
+        return pct if pct is not None else 0.0
 
 
 # In-memory cache: bucket_group -> (fetched_monotonic, ttl, {bucket_key: BucketUsage})
