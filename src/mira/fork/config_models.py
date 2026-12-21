@@ -23,7 +23,8 @@ class AutoMergeConfig(BaseModel):
     )
     merge: bool = True
     # auto: squash when commits were pushed after the first Mira review, else merge.
-    method: Literal["merge", "squash", "rebase", "auto"] = "merge"
+    # repo: the forge's own setting (Forgejo default_merge_style, GitHub's allowed methods).
+    method: Literal["repo", "merge", "squash", "rebase", "auto"] = "repo"
     min_confidence: int = Field(default=5, ge=1, le=5)
     require_walkthrough: bool = True
     allow_suggestions: bool = False

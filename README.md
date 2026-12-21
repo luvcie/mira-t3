@@ -15,6 +15,7 @@
 **Auto-merge** (GitHub and Forgejo)
 - Approves and merges a PR once the review score passes, after checking head SHA, labels, excluded paths, human change requests and unresolved threads.
 - Waits for running CI instead of skipping, and on GitHub keeps those waits across restarts.
+- Merges the way the repo is set to by default: Forgejo's default merge style, or on GitHub the first allowed of merge commit, squash and rebase.
 - `method: auto` squashes only when the PR needed review fix rounds, otherwise merges.
 - Per-repo merge policy in the dashboard, including a list of users whose commits are never squashed (for projects that grade per-author commit history).
 

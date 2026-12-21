@@ -3,7 +3,13 @@
 
 import { fetchJson, putJson } from "./http"
 
-export type MergeMethod = "inherit" | "merge" | "squash" | "rebase" | "auto"
+export type MergeMethod =
+  | "inherit"
+  | "repo"
+  | "merge"
+  | "squash"
+  | "rebase"
+  | "auto"
 
 export interface MergePolicy {
   method: MergeMethod

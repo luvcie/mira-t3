@@ -15,6 +15,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Auto-merge follows the repository's own merge method by default.** `auto_merge.method` gains `repo`, now the default instead of `merge`, and the dashboard's per-repo merge policy gains "Repo default". On Forgejo Mira merges with the repository's `default_merge_style` (merge, rebase, rebase-merge, squash or fast-forward-only). GitHub has no default method, so Mira uses the first one the repository allows of merge commit, squash and rebase, which is a merge commit wherever merge commits are allowed, as before. When the settings can't be read or the default is "manually merged", Mira merges with a merge commit. Set `merge`, `squash`, `rebase` or `auto` to keep a fixed method.
 - T3 Code thread cleanup now logs a warning when `thread_cleanup` asks for deletes but no cleanup token is configured (once per process), and when T3 Code refuses or fails a delete. Mira still falls back to settling or archiving the thread, but no longer does so silently.
 - The GitHub webhook dispatcher accepts any scheduler exposing `add_task` (the `TaskScheduler` protocol) instead of requiring FastAPI's `BackgroundTasks`, and the HMAC check is exported as `verify_signature` so other entry points can validate deliveries the same way. `_verify_signature` remains as an alias.
 

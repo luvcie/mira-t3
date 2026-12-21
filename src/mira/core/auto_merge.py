@@ -35,6 +35,10 @@ _MAX_GITHUB_PAGES = 30
 _GITHUB_PAGE = {"per_page": 100}
 # Forgejo caps page size at its MAX_RESPONSE_ITEMS (50 by default) and pages by Link header.
 _FORGEJO_PAGE = {"limit": 50}
+# Forgejo merge styles Mira can send as "Do", in the names default_merge_style uses.
+_FORGEJO_MERGE_STYLES = frozenset(
+    {"merge", "rebase", "rebase-merge", "squash", "fast-forward-only"}
+)
 
 
 @dataclass(frozen=True)
@@ -483,6 +487,39 @@ class _Forge:
             body["commit_message"] = message
         return "PUT", body
 
+    async def default_method(self, client: httpx.AsyncClient, owner: str, repo: str) -> str:
+        """The repository's own merge method, or "merge" when it cannot be read."""
+        try:
+            resp = await client.get(f"/repos/{owner}/{repo}")
+            resp.raise_for_status()
+            settings = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "Could not read %s/%s settings, merging with a merge commit: %s", owner, repo, exc
+            )
+            return "merge"
+        if not isinstance(settings, dict):
+            settings = {}
+        if self.label == "Forgejo":
+            style = str(settings.get("default_merge_style") or "")
+            if style in _FORGEJO_MERGE_STYLES:
+                return style
+        else:
+            # GitHub has no default method, so take the allowed ones in its merge button's order.
+            for flag, method in (
+                ("allow_merge_commit", "merge"),
+                ("allow_squash_merge", "squash"),
+                ("allow_rebase_merge", "rebase"),
+            ):
+                if settings.get(flag) is True:
+                    return method
+        logger.info(
+            "%s/%s has no default merge method Mira can use, merging with a merge commit",
+            owner,
+            repo,
+        )
+        return "merge"
+
 
 async def _forge_for(platform: str, provider: Any) -> _Forge | str:
     """The platform's API details and token, or why auto-merge cannot run on it."""
@@ -693,7 +730,9 @@ async def maybe_auto_merge(
         from mira.fork.merge_policy import load_policy
 
         policy = load_policy(owner, repo, platform)
-        method = cfg.method if policy.method == "inherit" else policy.method
+        method: str = cfg.method if policy.method == "inherit" else policy.method
+        if method == "repo":
+            method = await forge.default_method(client, owner, repo)
         if method == "auto":
             base_sha = str((pr.get("base") or {}).get("sha") or "")
             fix_rounds = await forge.has_fix_rounds(
