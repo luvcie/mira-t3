@@ -580,7 +580,10 @@ async def maybe_auto_merge(
 
         live_sha = str((pr.get("head") or {}).get("sha") or "")
         if not head_sha:
-            return AutoMergeOutcome(eligible=False, reason="reviewed head SHA missing")
+            # A caller that drops the SHA blocks every merge, so say so
+            msg = "reviewed head SHA missing"
+            logger.warning("Auto-merge skipped for %s: %s", pr_url, msg)
+            return AutoMergeOutcome(eligible=False, reason=msg)
         expected_sha = head_sha
         if not live_sha or live_sha != head_sha:
             msg = f"head SHA moved ({head_sha[:8]} -> {live_sha[:8]})"

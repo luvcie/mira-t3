@@ -363,24 +363,29 @@ async def test_auto_merge_blocks_unsafe_live_pr_states(
 
 
 @pytest.mark.asyncio
-async def test_auto_merge_blocks_unresolved_threads_disallowed_author_and_empty_sha() -> None:
+async def test_auto_merge_blocks_unresolved_threads_disallowed_author_and_empty_sha(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     api = _MockGitHubMergeApi()
 
     # Empty head_sha rejected before network calls
-    outcome_sha = await maybe_auto_merge(
-        cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
-        provider=_DummyProvider(),
-        owner="octo-org",
-        repo="demo-app",
-        number=7,
-        pr_url="https://github.com/octo-org/demo-app/pull/7",
-        head_sha="",
-        result=_clean_result(score=5),
-        bot_name="mira-bot",
-        transport=httpx.MockTransport(api.handler),
-    )
+    with caplog.at_level("WARNING", logger="mira.core.auto_merge"):
+        outcome_sha = await maybe_auto_merge(
+            cfg=AutoMergeConfig(enabled=True, repos=["octo-org/demo-app"]),
+            provider=_DummyProvider(),
+            owner="octo-org",
+            repo="demo-app",
+            number=7,
+            pr_url="https://github.com/octo-org/demo-app/pull/7",
+            head_sha="",
+            result=_clean_result(score=5),
+            bot_name="mira-bot",
+            transport=httpx.MockTransport(api.handler),
+        )
     assert outcome_sha.eligible is False
     assert "head SHA" in outcome_sha.reason
+    # Logged, since a caller dropping the SHA would otherwise block merges silently
+    assert "reviewed head SHA missing" in caplog.text
 
     # Unresolved bot thread (even if outdated) blocks merge
     outcome_thread = await maybe_auto_merge(
