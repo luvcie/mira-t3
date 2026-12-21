@@ -171,6 +171,7 @@ async def handle_forgejo_pr(
         _get_app_db().register_repo(owner, repo_name, platform="forgejo")
         token = await auth.get_token()
         provider = create_provider("forgejo", token)
+        head = pr.get("head") or {}
         await run_pr_review(
             provider,
             owner,
@@ -182,7 +183,9 @@ async def handle_forgejo_pr(
             platform="forgejo",
             on_skip=on_skip,
             pr_title=pr.get("title", "") or "",
-            head_branch=(pr.get("head") or {}).get("ref", "") or "",
+            # Auto-merge only merges the commit that was reviewed, so it needs the SHA
+            head_sha=str(head.get("sha") or ""),
+            head_branch=str(head.get("ref") or ""),
         )
     except Exception:
         logger.exception(

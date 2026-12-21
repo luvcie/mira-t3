@@ -240,3 +240,26 @@ async def test_comment_non_review_ignores_author_filter(client):
     assert resp.status_code == 200
     assert resp.json()["status"] == "processing"
     h.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_pr_review_gets_head_sha(forgejo_auth):
+    """The review is pinned to the pushed commit, which auto-merge needs to merge it."""
+    from mira.platforms.forgejo import webhook as fw
+
+    payload = _pr_payload("synchronized", "alice")
+    payload["pull_request"].update(
+        {
+            "html_url": "https://forge.example/o/r/pulls/7",
+            "head": {"sha": "abc123", "ref": "feature"},
+        }
+    )
+    with (
+        patch("mira.platforms.index_handlers._get_app_db"),
+        patch("mira.platforms.forgejo.webhook.create_provider", return_value=AsyncMock()),
+        patch("mira.platforms.handlers.run_pr_review", new=AsyncMock()) as rpr,
+    ):
+        await fw.handle_forgejo_pr(payload, forgejo_auth, BOT)
+    rpr.assert_awaited_once()
+    assert rpr.await_args.kwargs["head_sha"] == "abc123"
+    assert rpr.await_args.kwargs["head_branch"] == "feature"
