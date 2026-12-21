@@ -1199,7 +1199,7 @@ class TestRoutingProfilesAndStaleCancellation:
     ) -> None:
         from mira.llm.t3code import provider as t3_provider_mod
 
-        monkeypatch.setattr(t3_provider_mod, "_warned_missing_cleanup_token", False)
+        monkeypatch.setattr(t3_provider_mod, "_warned_missing_cleanup_token", set())
         monkeypatch.delenv("MIRA_T3CODE_CLEANUP_TOKEN", raising=False)
         mock = MockT3McpServer()
         cfg = LLMConfig(
@@ -1302,6 +1302,193 @@ class TestRoutingProfilesAndStaleCancellation:
         # Task cancellation must not double-interrupt/delete a thread already cleaned by shutdown.
         assert mock.interrupted_threads == ["thread-1"]
         assert deleted == ["thread-1"]
+
+
+@pytest.mark.asyncio
+async def test_provider_tags_launched_threads_when_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mira.llm.t3code import provider as t3_provider_mod
+
+    tagged: list[tuple[str, str, str, str]] = []
+
+    async def _fake_tag(
+        endpoint: str, *, thread_id: str, tag: str, token: str, timeout: float = 15.0
+    ) -> bool:
+        tagged.append((endpoint, thread_id, tag, token))
+        return True
+
+    monkeypatch.setattr(t3_provider_mod, "tag_thread_via_ws", _fake_tag)
+    cleanup_file = tmp_path / "cleanup.token"
+    cleanup_file.write_text("cleanup-tok\n", encoding="utf-8")
+    cfg = LLMConfig(
+        provider="t3code",
+        model="codex::gpt-6.2-sol",
+        t3code=T3CodeConfig(
+            endpoint="http://127.0.0.1:13773/mcp",
+            cleanup_token_file=str(cleanup_file),
+            thread_cleanup="settle",
+            thread_tag="  mira_review ",
+        ),
+    )
+    mock = MockT3McpServer()
+    await T3CodeProvider(cfg, transport=mock.transport()).complete(
+        [{"role": "user", "content": "hello"}], json_mode=False
+    )
+    assert tagged == [("http://127.0.0.1:13773/mcp", "thread-1", "mira_review", "cleanup-tok")]
+
+    # Without a cleanup token the review still runs, untagged, with one warning.
+    tagged.clear()
+    monkeypatch.setattr(t3_provider_mod, "_warned_missing_cleanup_token", set())
+    monkeypatch.delenv("MIRA_T3CODE_CLEANUP_TOKEN", raising=False)
+    no_token = LLMConfig(
+        provider="t3code",
+        model="codex::gpt-6.2-sol",
+        t3code=T3CodeConfig(
+            endpoint="http://127.0.0.1:13773/mcp",
+            thread_cleanup="settle",
+            thread_tag="mira_review",
+        ),
+    )
+    provider = T3CodeProvider(no_token, transport=MockT3McpServer().transport())
+    with caplog.at_level(logging.WARNING, logger=t3_provider_mod.logger.name):
+        await provider.complete([{"role": "user", "content": "hello"}], json_mode=False)
+        await provider.complete([{"role": "user", "content": "hello"}], json_mode=False)
+    assert tagged == []
+    warnings = [r for r in caplog.records if "left untagged" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_review_survives_tagging_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mira.llm.t3code import provider as t3_provider_mod
+
+    async def _broken_tag(
+        endpoint: str, *, thread_id: str, tag: str, token: str, timeout: float = 15.0
+    ) -> bool:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(t3_provider_mod, "tag_thread_via_ws", _broken_tag)
+    cleanup_file = tmp_path / "cleanup.token"
+    cleanup_file.write_text("cleanup-tok\n", encoding="utf-8")
+    cfg = LLMConfig(
+        provider="t3code",
+        model="codex::gpt-6.2-sol",
+        t3code=T3CodeConfig(
+            endpoint="http://127.0.0.1:13773/mcp",
+            cleanup_token_file=str(cleanup_file),
+            thread_cleanup="settle",
+            thread_tag="mira_review",
+        ),
+    )
+    mock = MockT3McpServer()
+    out = await T3CodeProvider(cfg, transport=mock.transport()).complete(
+        [{"role": "user", "content": "hello"}], json_mode=False
+    )
+    assert out
+    assert mock.settled_threads == ["thread-1"]
+
+
+def test_thread_tag_config_is_trimmed_and_single_line() -> None:
+    assert T3CodeConfig(thread_tag="  mira_review ").thread_tag == "mira_review"
+    assert T3CodeConfig(thread_tag="   ").thread_tag is None
+    with pytest.raises(ValueError):
+        T3CodeConfig(thread_tag="mira\nreview")
+    with pytest.raises(ValueError):
+        T3CodeConfig(thread_tag="x" * 65)
+
+
+@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+def test_thread_tag_rejects_unicode_line_separators(separator: str) -> None:
+    with pytest.raises(ValueError):
+        T3CodeConfig(thread_tag=f"mira{separator}review")
+
+
+@pytest.mark.asyncio
+async def test_provider_review_survives_token_resolution_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mira.llm.t3code import provider as t3_provider_mod
+
+    def _broken_resolve(t3: T3CodeConfig) -> str | None:
+        raise PermissionError("cleanup token file is unreadable")
+
+    monkeypatch.setattr(t3_provider_mod, "resolve_t3code_cleanup_token", _broken_resolve)
+    cfg = LLMConfig(
+        provider="t3code",
+        model="codex::gpt-6.2-sol",
+        t3code=T3CodeConfig(
+            endpoint="http://127.0.0.1:13773/mcp",
+            thread_cleanup="settle",
+            thread_tag="mira_review",
+        ),
+    )
+    mock = MockT3McpServer()
+    with caplog.at_level(logging.WARNING, logger=t3_provider_mod.logger.name):
+        out = await T3CodeProvider(cfg, transport=mock.transport()).complete(
+            [{"role": "user", "content": "hello"}], json_mode=False
+        )
+    assert out
+    assert mock.settled_threads == ["thread-1"]
+    assert any("Could not tag T3 Code thread" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_missing_token_warns_once_per_feature_across_values(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mira.llm.t3code import provider as t3_provider_mod
+
+    monkeypatch.setattr(t3_provider_mod, "_warned_missing_cleanup_token", set())
+    monkeypatch.delenv("MIRA_T3CODE_CLEANUP_TOKEN", raising=False)
+    with caplog.at_level(logging.WARNING, logger=t3_provider_mod.logger.name):
+        for tag in ("mira_review", "other_tag"):
+            await t3_provider_mod._tag_thread_with_config(T3CodeConfig(thread_tag=tag), "thread-1")
+    warnings = [r for r in caplog.records if "left untagged" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_tag_thread_via_ws_sends_tag_set_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+    import sys
+    import types
+
+    from mira.llm.t3code import client as client_mod
+
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _r: httpx.Response(200, json={"ticket": "t"}))
+    monkeypatch.setattr(
+        client_mod.httpx, "AsyncClient", lambda **kw: real_client(transport=transport, **kw)
+    )
+    sent: list[dict[str, Any]] = []
+
+    class _Ws:
+        async def send(self, data: str) -> None:
+            sent.append(json.loads(data))
+
+        async def recv(self) -> str:
+            return json.dumps(
+                {"_tag": "Exit", "requestId": sent[-1]["id"], "exit": {"_tag": "Success"}}
+            )
+
+    @contextlib.asynccontextmanager
+    async def _connect(*_a: Any, **_kw: Any):  # type: ignore[no-untyped-def]
+        yield _Ws()
+
+    monkeypatch.setitem(sys.modules, "websockets", types.SimpleNamespace(connect=_connect))
+    ok = await client_mod.tag_thread_via_ws(
+        "http://127.0.0.1:13773/mcp", thread_id="t1", tag="mira_review", token="tok"
+    )
+    assert ok is True
+    command = sent[0]["payload"]
+    assert command["type"] == "thread.tag.set"
+    assert command["threadId"] == "t1"
+    assert command["tag"] == "mira_review"
+    assert command["tagged"] is True
+    assert command["commandId"].startswith("mira-tag-")
 
 
 @pytest.mark.asyncio

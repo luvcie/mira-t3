@@ -41,6 +41,9 @@ llm:
     # thread_cleanup: delete_all
     # cleanup_token_file: /run/secrets/t3code-cleanup.token
     title_prefix: "Mira Review"
+    # Tag every Mira thread (needs cleanup_token_file) so T3 Code can hide them and
+    # their notifications: add the tag to hiddenThreadTags and turn on hideTaggedThreads.
+    # thread_tag: mira_review
     # Optional cross-model & usage-aware reviewer selection (queries local T3 threads
     # privately and built-in Linux CLI/OAuth usage probes for Codex, Claude, Antigravity,
     # and Grok; never posts author models on GitHub).

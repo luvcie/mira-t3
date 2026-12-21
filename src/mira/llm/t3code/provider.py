@@ -27,7 +27,12 @@ from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputErro
 
 if TYPE_CHECKING:
     from mira.config import LLMConfig
-from mira.llm.t3code.client import T3CodeMcpClient, T3CodeMcpError, delete_thread_via_ws
+from mira.llm.t3code.client import (
+    T3CodeMcpClient,
+    T3CodeMcpError,
+    delete_thread_via_ws,
+    tag_thread_via_ws,
+)
 from mira.llm.t3code.models import (
     T3_ROUTING_STAGES,
     T3_RUNTIME_MODE_ORDER,
@@ -140,22 +145,40 @@ def active_thread_count(endpoint: str | None = None) -> int:
     return _active_threads.get(endpoint, 0)
 
 
-_warned_missing_cleanup_token = False
+_warned_missing_cleanup_token: set[str] = set()
 
 
-def _warn_missing_cleanup_token(t3: T3CodeConfig, policy: str) -> None:
-    """Warn once that `thread_cleanup` wants deletes but no cleanup token is configured."""
-    global _warned_missing_cleanup_token
-    if _warned_missing_cleanup_token:
+def _warn_missing_cleanup_token(t3: T3CodeConfig, key: str, feature: str, consequence: str) -> None:
+    """Warn once per feature `key` that it needs a cleanup token but none is configured."""
+    if key in _warned_missing_cleanup_token:
         return
-    _warned_missing_cleanup_token = True
+    _warned_missing_cleanup_token.add(key)
     logger.warning(
-        "thread_cleanup is %r but no T3 Code cleanup token is configured "
-        "(set cleanup_token_file or %s), so Mira settles or archives its threads "
-        "instead of deleting them",
-        policy,
+        "%s but no T3 Code cleanup token is configured (set cleanup_token_file or %s), so %s",
+        feature,
         t3.cleanup_token_env or "MIRA_T3CODE_CLEANUP_TOKEN",
+        consequence,
     )
+
+
+async def _tag_thread_with_config(t3: T3CodeConfig, thread_id: str) -> None:
+    """Tag a newly launched Mira thread with `thread_tag`, never failing the review."""
+    tag = t3.thread_tag
+    if not tag:
+        return
+    try:
+        token = resolve_t3code_cleanup_token(t3)
+        if not token:
+            _warn_missing_cleanup_token(
+                t3, "thread_tag", f"thread_tag is {tag!r}", "Mira's threads are left untagged"
+            )
+            return
+        tagged = await tag_thread_via_ws(t3.endpoint, thread_id=thread_id, tag=tag, token=token)
+    except Exception as exc:
+        logger.warning("Could not tag T3 Code thread %s with %r: %s", thread_id, tag, exc)
+        return
+    if not tagged:
+        logger.warning("T3 Code refused to tag thread %s with %r", thread_id, tag)
 
 
 async def _cleanup_thread_with_config(
@@ -192,7 +215,12 @@ async def _cleanup_thread_with_config(
                     thread_id,
                 )
         else:
-            _warn_missing_cleanup_token(t3, policy)
+            _warn_missing_cleanup_token(
+                t3,
+                "thread_cleanup",
+                f"thread_cleanup is {policy!r}",
+                "Mira settles or archives its threads instead of deleting them",
+            )
 
     if policy == "settle" and not failed:
         action = "settle"
@@ -1117,6 +1145,7 @@ class T3CodeProvider:
                             "t3code_launch_failed", detail="missing threadId in response"
                         )
                     _live_threads[thread_id] = (t3, self.purpose, self._transport)
+                    await _tag_thread_with_config(t3, thread_id)
 
                     logger.info(
                         "Launched T3 Code thread %s (provider=%s, model=%s, mode=%s/%s, purpose=%s)",
