@@ -65,22 +65,22 @@ def build_stage_llms(
 ) -> dict[str, Any]:
     """Build per-stage LLM providers honoring multi-model routing when configured."""
     overrides = stage_overrides or {}
-    review_cfg = llm_config_for("review", config.llm)
-    if "review" in overrides:
-        review_cfg = apply_stage_override(review_cfg, overrides["review"])
-    llm = create_llm(review_cfg)
 
-    indexing_llm = create_llm(llm_config_for("indexing", config.llm))
+    def _for_stage(stage: str) -> Any:
+        cfg = llm_config_for(stage, config.llm)
+        if stage in overrides:
+            cfg = apply_stage_override(cfg, overrides[stage])
+        return cfg
 
-    security_cfg = llm_config_for("security", config.llm)
-    if "security" in overrides:
-        security_cfg = apply_stage_override(security_cfg, overrides["security"])
-    security_llm = create_llm(security_cfg)
+    llm = create_llm(_for_stage("review"))
+    indexing_llm = create_llm(_for_stage("indexing"))
+    security_llm = create_llm(_for_stage("security"))
 
     optional = optional_stage_llms(
         config,
         create_llm=create_llm,
-        stage_config=lambda stage: llm_config_for(stage, config.llm),
+        stage_config=_for_stage,
+        stage_overrides=overrides,
     )
     return {
         "llm": llm,
@@ -118,18 +118,56 @@ async def resolve_cross_model_stage_overrides(
         return {}
 
 
+async def create_stage_llm(
+    config: Any,
+    stage: str,
+    *,
+    create_llm: Callable[[Any], Any],
+    llm_config_for: Callable[..., Any],
+    use_dashboard: bool = True,
+    fallback_llm: Any = None,
+) -> Any:
+    """Create an LLM for a standalone stage, applying usage-aware routing when enabled."""
+    override = None
+    if (
+        is_t3_provider(config.llm.provider)
+        and config.llm.t3code.cross_model.enabled
+        and stage in config.llm.t3code.cross_model.stages
+    ):
+        from mira.llm.t3code.cross_model import resolve_usage_stage_override
+
+        try:
+            override = await resolve_usage_stage_override(config.llm.t3code, stage)
+        except Exception as exc:
+            logger.warning(
+                "Usage-aware selection failed for stage=%s (using default): %s", stage, exc
+            )
+    if override is None and fallback_llm is not None:
+        return fallback_llm
+    stage_cfg = (
+        llm_config_for(stage, config.llm)
+        if use_dashboard
+        else llm_config_for(stage, config.llm, use_dashboard=False)
+    )
+    if override is not None:
+        stage_cfg = apply_stage_override(stage_cfg, override)
+    return create_llm(stage_cfg)
+
+
 def optional_stage_llms(
     config: Any,
     *,
     create_llm: Callable[[Any], Any],
     stage_config: Callable[[str], Any],
     use_dashboard: bool = True,
+    stage_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Verification/summary/dependency LLMs, built only when that stage has its own route."""
+    """Verification/summary/dependency LLMs, built when routed or dynamically overridden."""
+    overrides = stage_overrides or {}
     return {
         f"{stage}_llm": (
             create_llm(stage_config(stage))
-            if has_stage_route(config, stage, use_dashboard=use_dashboard)
+            if (stage in overrides or has_stage_route(config, stage, use_dashboard=use_dashboard))
             else None
         )
         for stage in ("verification", "summary", "dependency")

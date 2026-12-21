@@ -565,13 +565,19 @@ async def _run_initial_indexing(default_mode: str) -> None:
 
     from mira.config import load_config
     from mira.dashboard.models_config import llm_config_for
+    from mira.fork.stage_routing import create_stage_llm
     from mira.index.indexer import IndexingRecoveryPending, index_repo
     from mira.llm import create_llm
     from mira.platforms.fetch import EmptyRepoError, make_fetcher
 
     try:
         config = load_config()
-        llm = create_llm(llm_config_for("indexing", config.llm))
+        llm = await create_stage_llm(
+            config,
+            "indexing",
+            create_llm=create_llm,
+            llm_config_for=llm_config_for,
+        )
     except Exception as exc:
         # Runs as a fire-and-forget task: without this, the error is lost and
         # every repo in the batch stays "indexing" until a restart.

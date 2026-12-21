@@ -568,9 +568,15 @@ async def trigger_index(owner: str, repo: str, request: Request, full: bool = Fa
         job = tracker.start(full_name)
         try:
             from mira.dashboard.models_config import llm_config_for
+            from mira.fork.stage_routing import create_stage_llm
 
             config = load_config()
-            llm = create_llm(llm_config_for("indexing", config.llm))
+            llm = await create_stage_llm(
+                config,
+                "indexing",
+                create_llm=create_llm,
+                llm_config_for=llm_config_for,
+            )
             store = IndexStore.open(owner, repo, platform=platform, allow_fallback=False)
             run = store.claim_index_run()
             count = await index_repo(

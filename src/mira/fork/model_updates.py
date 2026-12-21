@@ -65,7 +65,7 @@ def pinned_model_specs(effective_llm: Any, routing: dict[str, str]) -> list[str]
     if t3.fallback.enabled:
         specs += list(t3.fallback.targets)
     pool = t3.cross_model
-    for candidate in [pool.default_target, *pool.candidates]:
+    for candidate in [pool.default_target, *pool.candidates, *pool.light_candidates]:
         if candidate is not None:
             specs.append(f"{candidate.provider}::{candidate.model}")
     return specs

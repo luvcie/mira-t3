@@ -492,6 +492,12 @@ def _extract_families_from_matches(
     )
 
 
+# Stages that prefer `light_candidates` when configured (falling back to `candidates`).
+_LIGHT_STAGES = frozenset({"indexing", "summary", "dependency"})
+# Adversarial review stages that consider PR authoring model families.
+_ADVERSARIAL_STAGES = frozenset({"review", "security", "verification"})
+
+
 def select_cross_model_targets(
     cm_cfg: T3CodeCrossModelConfig,
     *,
@@ -499,16 +505,18 @@ def select_cross_model_targets(
     usage: dict[str, BucketUsage] | None = None,
     cooldown_checker: Callable[[str], bool] | None = None,
 ) -> dict[str, T3CodeCrossModelCandidate]:
-    """Choose reviewer/security targets respecting cross-model families and usage caps."""
+    """Choose per-stage targets respecting usage headroom and cross-model families."""
     if not cm_cfg.enabled:
         return {}
     candidates = list(cm_cfg.candidates)
-    if not candidates and cm_cfg.default_target is None:
+    light_candidates = list(cm_cfg.light_candidates) or candidates
+    if not candidates and not light_candidates and cm_cfg.default_target is None:
         return {}
 
     usage_map = usage or {}
     in_cooldown = cooldown_checker or (lambda _provider: False)
     cap = cm_cfg.max_usage_percent
+    usage_gap = cm_cfg.max_usage_gap
 
     def _is_under_cap(cand: T3CodeCrossModelCandidate) -> bool:
         bucket = usage_map.get(infer_usage_bucket(cand))
@@ -519,6 +527,29 @@ def select_cross_model_targets(
         if bucket.max_percent is None:
             return True
         return bucket.max_percent < cap
+
+    def _is_in_band(cand: T3CodeCrossModelCandidate, ceiling: float) -> bool:
+        bucket = usage_map.get(infer_usage_bucket(cand))
+        if bucket is None or bucket.unavailable or bucket.max_percent is None:
+            return False
+        return bucket.sort_percent <= ceiling
+
+    def _min_healthy_usage(
+        pool_candidates: list[T3CodeCrossModelCandidate],
+        excluded_specs: set[str],
+    ) -> float | None:
+        if not usage_map:
+            return None
+        measured: list[float] = []
+        for cand in pool_candidates:
+            if cand.to_model_spec() in excluded_specs:
+                continue
+            if in_cooldown(cand.provider) or not _is_under_cap(cand):
+                continue
+            bucket = usage_map.get(infer_usage_bucket(cand))
+            if bucket is not None and not bucket.unavailable and bucket.max_percent is not None:
+                measured.append(bucket.sort_percent)
+        return min(measured) if measured else None
 
     def _usage_rank(idx_cand: tuple[int, T3CodeCrossModelCandidate]) -> tuple[int, float, int]:
         idx, cand = idx_cand
@@ -535,21 +566,33 @@ def select_cross_model_targets(
 
     def _pick_ranked(
         *,
-        exclude_families: frozenset[str],
+        pool_candidates: list[T3CodeCrossModelCandidate] | None = None,
+        exclude_families: frozenset[str] = frozenset(),
         exclude_specs: set[str] | None = None,
         prefer_distinct_family_from: str | None = None,
     ) -> T3CodeCrossModelCandidate | None:
+        active_pool = candidates if pool_candidates is None else pool_candidates
+        if not active_pool:
+            return None
         excluded_specs = exclude_specs or set()
+        primary_exclude = authoring.primary_families if exclude_families else frozenset()
+
+        band_ceiling: float | None = None
+        if usage_gap is not None:
+            min_usage = _min_healthy_usage(active_pool, excluded_specs)
+            if min_usage is not None:
+                band_ceiling = min_usage + usage_gap
 
         def _filter(
             *,
             fams: frozenset[str],
+            enforce_band: bool,
             enforce_cap: bool,
             enforce_cooldown: bool,
             extra_family: str | None,
         ) -> list[tuple[int, T3CodeCrossModelCandidate]]:
             out: list[tuple[int, T3CodeCrossModelCandidate]] = []
-            for idx, cand in enumerate(candidates):
+            for idx, cand in enumerate(active_pool):
                 if cand.to_model_spec() in excluded_specs:
                     continue
                 fam = model_family(cand.model)
@@ -561,28 +604,51 @@ def select_cross_model_targets(
                     continue
                 if enforce_cap and not _is_under_cap(cand):
                     continue
+                if (
+                    enforce_band
+                    and band_ceiling is not None
+                    and not _is_in_band(cand, band_ceiling)
+                ):
+                    continue
                 out.append((idx, cand))
             return out
 
-        seen_tiers: set[tuple[frozenset[str], bool, bool, str | None]] = set()
-        tiers = [
-            (exclude_families, True, True, prefer_distinct_family_from),
-            (exclude_families, True, True, None),
-            (authoring.primary_families, True, True, prefer_distinct_family_from),
-            (authoring.primary_families, True, True, None),
-            (exclude_families, False, True, None),
-            (authoring.primary_families, False, True, None),
-            (frozenset(), True, True, None),
-            (frozenset(), False, True, None),
-            (frozenset(), False, False, None),
-        ]
+        seen_tiers: set[tuple[frozenset[str], bool, bool, bool, str | None]] = set()
+        tiers: list[tuple[frozenset[str], bool, bool, bool, str | None]] = []
+        if band_ceiling is not None:
+            # Usage goes first: pick inside the low-usage band, preferring
+            # non-authoring (and distinct-from-review) families inside that band.
+            tiers.extend(
+                [
+                    (exclude_families, True, True, True, prefer_distinct_family_from),
+                    (exclude_families, True, True, True, None),
+                    (primary_exclude, True, True, True, prefer_distinct_family_from),
+                    (primary_exclude, True, True, True, None),
+                    (frozenset(), True, True, True, prefer_distinct_family_from),
+                    (frozenset(), True, True, True, None),
+                ]
+            )
+        tiers.extend(
+            [
+                (exclude_families, False, True, True, prefer_distinct_family_from),
+                (exclude_families, False, True, True, None),
+                (primary_exclude, False, True, True, prefer_distinct_family_from),
+                (primary_exclude, False, True, True, None),
+                (exclude_families, False, False, True, None),
+                (primary_exclude, False, False, True, None),
+                (frozenset(), False, True, True, None),
+                (frozenset(), False, False, True, None),
+                (frozenset(), False, False, False, None),
+            ]
+        )
         for tier in tiers:
             if tier in seen_tiers:
                 continue
             seen_tiers.add(tier)
-            fams, enforce_cap, enforce_cd, extra_fam = tier
+            fams, enforce_band, enforce_cap, enforce_cd, extra_fam = tier
             pool = _filter(
                 fams=fams,
+                enforce_band=enforce_band,
                 enforce_cap=enforce_cap,
                 enforce_cooldown=enforce_cd,
                 extra_family=extra_fam,
@@ -608,10 +674,14 @@ def select_cross_model_targets(
             if picked is not None:
                 selected["review"] = picked
 
+    review_cand = selected.get("review")
+    review_family = model_family(review_cand.model) if review_cand else None
+    # When max_usage_gap is unset (strict cross-model mode), keep excluding the exact
+    # review spec for security so security picks a second model; in usage-first mode
+    # prefer a distinct family inside the band without jumping to a high-usage bucket.
+    review_specs = {review_cand.to_model_spec()} if (review_cand and usage_gap is None) else set()
+
     if "security" in cm_cfg.stages:
-        review_cand = selected.get("review")
-        review_family = model_family(review_cand.model) if review_cand else None
-        review_specs = {review_cand.to_model_spec()} if review_cand else set()
         sec = _pick_ranked(
             exclude_families=authoring.all_families,
             exclude_specs=review_specs,
@@ -622,7 +692,77 @@ def select_cross_model_targets(
         if sec is not None:
             selected["security"] = sec
 
+    if "verification" in cm_cfg.stages:
+        ver = _pick_ranked(
+            exclude_families=authoring.all_families,
+            prefer_distinct_family_from=review_family,
+        )
+        if ver is None and review_cand is not None:
+            ver = review_cand
+        if ver is not None:
+            selected["verification"] = ver
+
+    for stage in ("indexing", "summary", "dependency", "chat"):
+        if stage not in cm_cfg.stages:
+            continue
+        stage_pool = light_candidates if stage in _LIGHT_STAGES else candidates
+        picked = _pick_ranked(pool_candidates=stage_pool)
+        if picked is None and cm_cfg.default_target is not None:
+            picked = cm_cfg.default_target
+        if picked is not None:
+            selected[stage] = picked
+
     return selected
+
+
+def _collect_needed_buckets(cm_cfg: T3CodeCrossModelConfig) -> set[str]:
+    needed = {infer_usage_bucket(c) for c in cm_cfg.candidates}
+    needed.update(infer_usage_bucket(c) for c in cm_cfg.light_candidates)
+    if cm_cfg.default_target is not None:
+        needed.add(infer_usage_bucket(cm_cfg.default_target))
+    return needed
+
+
+async def resolve_usage_stage_override(
+    t3_cfg: T3CodeConfig,
+    stage: str,
+) -> T3CodeCrossModelCandidate | None:
+    """Resolve a single usage-aware stage override without PR thread lookup."""
+    cm_cfg = t3_cfg.cross_model
+    if not cm_cfg.enabled or stage not in cm_cfg.stages:
+        return None
+    pool = (
+        list(cm_cfg.light_candidates) or list(cm_cfg.candidates)
+        if stage in _LIGHT_STAGES
+        else list(cm_cfg.candidates)
+    )
+    if not pool and cm_cfg.default_target is None:
+        return None
+
+    needed_buckets = {infer_usage_bucket(c) for c in pool}
+    if stage == "review" and cm_cfg.default_target is not None:
+        needed_buckets.add(infer_usage_bucket(cm_cfg.default_target))
+
+    usage = (
+        await probe_buckets(needed_buckets, cache_ttl_seconds=cm_cfg.usage_cache_ttl_seconds)
+        if cm_cfg.usage_probes and needed_buckets
+        else {}
+    )
+    selected = select_cross_model_targets(
+        cm_cfg.model_copy(update={"stages": [stage]}),
+        authoring=AuthoringContext(),
+        usage=usage,
+        cooldown_checker=lambda prov: is_provider_in_cooldown(t3_cfg.endpoint, prov),
+    )
+    picked = selected.get(stage)
+    if picked is not None:
+        logger.info(
+            "Usage-aware selection for stage=%s: %s(%s)",
+            stage,
+            picked.to_model_spec(),
+            picked.reasoning_effort or "default",
+        )
+    return picked
 
 
 async def resolve_cross_model_overrides(
@@ -636,12 +776,12 @@ async def resolve_cross_model_overrides(
 ) -> dict[str, T3CodeCrossModelCandidate]:
     """Resolve per-stage cross-model overrides for a PR review (never raises)."""
     cm_cfg = t3_cfg.cross_model
-    if not cm_cfg.enabled or not (cm_cfg.candidates or cm_cfg.default_target):
+    if not cm_cfg.enabled or not (
+        cm_cfg.candidates or cm_cfg.light_candidates or cm_cfg.default_target
+    ):
         return {}
 
-    needed_buckets = {infer_usage_bucket(c) for c in cm_cfg.candidates}
-    if cm_cfg.default_target is not None:
-        needed_buckets.add(infer_usage_bucket(cm_cfg.default_target))
+    needed_buckets = _collect_needed_buckets(cm_cfg)
 
     async def _fetch_usage() -> dict[str, BucketUsage]:
         if not cm_cfg.usage_probes or not needed_buckets:
@@ -651,17 +791,19 @@ async def resolve_cross_model_overrides(
             cache_ttl_seconds=cm_cfg.usage_cache_ttl_seconds,
         )
 
-    authoring, usage = await asyncio.gather(
-        detect_authoring_model_families(
+    async def _fetch_authoring() -> AuthoringContext:
+        if not any(s in _ADVERSARIAL_STAGES for s in cm_cfg.stages):
+            return AuthoringContext()
+        return await detect_authoring_model_families(
             t3_cfg,
             owner=owner,
             repo=repo,
             pr_url=pr_url,
             pr_number=pr_number,
             head_branch=head_branch,
-        ),
-        _fetch_usage(),
-    )
+        )
+
+    authoring, usage = await asyncio.gather(_fetch_authoring(), _fetch_usage())
     selected = select_cross_model_targets(
         cm_cfg,
         authoring=authoring,

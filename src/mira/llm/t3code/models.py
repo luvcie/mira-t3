@@ -148,18 +148,33 @@ class T3CodeCrossModelCandidate(BaseModel):
         return format_t3code_model_spec(self.provider, self.model)
 
 
+CrossModelStage = Literal[
+    "review",
+    "security",
+    "verification",
+    "summary",
+    "dependency",
+    "indexing",
+    "chat",
+]
+
+
 class T3CodeCrossModelConfig(BaseModel):
     """Deployment-only cross-model and usage-aware reviewer routing."""
 
     enabled: bool = False
-    stages: list[Literal["review", "security"]] = Field(
-        default_factory=lambda: ["review", "security"]
-    )
+    stages: list[CrossModelStage] = Field(default_factory=lambda: ["review", "security"])
     usage_probes: bool = True
     usage_cache_ttl_seconds: int = Field(default=300, ge=30)
     max_usage_percent: float = Field(default=85.0, ge=0.0, le=100.0)
+    # When set, usage goes first: cross-model family avoidance only chooses
+    # among healthy candidates within `min_usage + max_usage_gap` percentage points.
+    max_usage_gap: float | None = Field(default=None, ge=0.0, le=100.0)
     default_target: T3CodeCrossModelCandidate | None = None
     candidates: list[T3CodeCrossModelCandidate] = Field(default_factory=list)
+    # Optional fast/light candidate pool for indexing, summary, and dependency stages.
+    # Falls back to `candidates` when empty.
+    light_candidates: list[T3CodeCrossModelCandidate] = Field(default_factory=list)
     subagent_window_seconds: int = Field(default=7200, ge=60)
 
 

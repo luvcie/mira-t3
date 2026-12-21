@@ -46,15 +46,14 @@ llm:
     # and Grok; never posts author models on GitHub).
     # cross_model:
     #   enabled: true
-    #   stages: [review, security]
+    #   stages: [review, security, verification, summary, dependency, indexing, chat]
     #   usage_probes: true
     #   usage_cache_ttl_seconds: 300
     #   max_usage_percent: 85
-    #   default_target:
-    #     provider: antigravity
-    #     model: gemini-4-neon
-    #     reasoning_effort: medium
-    #     usage_bucket: agy.gemini
+    #   # Usage goes first: cross-model family avoidance only picks within
+    #   # `min_usage + max_usage_gap` percentage points of the lowest-usage bucket.
+    #   max_usage_gap: 20
+    #   # Omit default_target so external/teammate PRs also route by lowest usage.
     #   candidates:
     #     - provider: antigravity
     #       model: gemini-4-neon
@@ -74,6 +73,27 @@ llm:
     #     - provider: claudeAgent
     #       model: claude-opus-5-5
     #       reasoning_effort: medium
+    #       usage_bucket: claude
+    #   # Optional light/fast pool for indexing, summary, and dependency stages.
+    #   light_candidates:
+    #     - provider: antigravity
+    #       model: gemini-4-hydrogen
+    #       reasoning_effort: low
+    #       usage_bucket: agy.gemini
+    #     - provider: antigravity
+    #       model: claude-sonnet-5-5
+    #       reasoning_effort: low
+    #       usage_bucket: agy.claude
+    #     - provider: codex
+    #       model: gpt-6-luna
+    #       reasoning_effort: low
+    #       usage_bucket: codex
+    #     - provider: cursor
+    #       model: grok-4.7
+    #       usage_bucket: grok
+    #     - provider: claudeAgent
+    #       model: claude-haiku-5-5
+    #       reasoning_effort: low
     #       usage_bucket: claude
 
   # Multi-model per-stage routing across any discovered T3 Code providers.

@@ -431,8 +431,14 @@ async def index_repo(
         config = load_config()
     if llm is None:
         from mira.dashboard.models_config import llm_config_for
+        from mira.fork.stage_routing import create_stage_llm
 
-        llm = create_llm(llm_config_for("indexing", config.llm))
+        llm = await create_stage_llm(
+            config,
+            "indexing",
+            create_llm=create_llm,
+            llm_config_for=llm_config_for,
+        )
     owns_store = store is None
     if store is None:
         store = IndexStore.open(owner, repo, platform=platform, allow_fallback=False)
@@ -1034,8 +1040,14 @@ async def index_diff(
         config = load_config()
     if llm is None:
         from mira.dashboard.models_config import llm_config_for
+        from mira.fork.stage_routing import create_stage_llm
 
-        llm = create_llm(llm_config_for("indexing", config.llm))
+        llm = await create_stage_llm(
+            config,
+            "indexing",
+            create_llm=create_llm,
+            llm_config_for=llm_config_for,
+        )
     owns_store = store is None
     if store is None:
         store = IndexStore.open(owner, repo, platform=platform, allow_fallback=False)
