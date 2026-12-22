@@ -214,7 +214,7 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
                     db_model = _app_db.get_setting("security_model")
                     db_thinking = _app_db.get_setting("review_thinking_mode")
                     db_review = _app_db.get_setting("review_model")
-                elif purpose in {"verification", "summary", "dependency", "chat"}:
+                elif purpose in {"simplicity", "verification", "summary", "dependency", "chat"}:
                     db_thinking = _app_db.get_setting("review_thinking_mode")
                     db_review = _app_db.get_setting("review_model")
                     db_indexing = _app_db.get_setting("indexing_model")
@@ -299,7 +299,7 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
         config_model = cfg_route_spec or base.summary_model
         if active_effort:
             thinking_mode = None if active_effort == "off" else active_effort
-    elif purpose in {"dependency", "chat"}:
+    elif purpose in {"simplicity", "dependency", "chat"}:
         fallback_tier = (
             get_indexing_model(base, db_indexing)
             if purpose == "dependency"
@@ -309,6 +309,8 @@ def llm_config_for(purpose: str, base: LLMConfig, *, use_dashboard: bool = True)
         config_model = cfg_route_spec
         if active_effort:
             thinking_mode = None if active_effort == "off" else active_effort
+        elif purpose == "simplicity":
+            thinking_mode = get_review_thinking_mode(base, db_thinking)
     else:
         return base.model_copy(update={"reasoning_effort": None, "api_style": resolved_style})
 

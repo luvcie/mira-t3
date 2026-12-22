@@ -151,6 +151,7 @@ class T3CodeCrossModelCandidate(BaseModel):
 CrossModelStage = Literal[
     "review",
     "security",
+    "simplicity",
     "verification",
     "summary",
     "dependency",

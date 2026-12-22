@@ -162,7 +162,7 @@ def optional_stage_llms(
     use_dashboard: bool = True,
     stage_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Verification/summary/dependency LLMs, built when routed or dynamically overridden."""
+    """Simplicity/verification/summary/dependency LLMs, built when routed or overridden."""
     overrides = stage_overrides or {}
     return {
         f"{stage}_llm": (
@@ -170,7 +170,7 @@ def optional_stage_llms(
             if (stage in overrides or has_stage_route(config, stage, use_dashboard=use_dashboard))
             else None
         )
-        for stage in ("verification", "summary", "dependency")
+        for stage in ("simplicity", "verification", "summary", "dependency")
     }
 
 

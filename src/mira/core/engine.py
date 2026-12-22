@@ -607,6 +607,7 @@ class ReviewEngine:
         dry_run: bool = False,
         indexing_llm: LLMProviderProtocol | None = None,
         security_llm: LLMProviderProtocol | None = None,
+        simplicity_llm: LLMProviderProtocol | None = None,
         verification_llm: LLMProviderProtocol | None = None,
         summary_llm: LLMProviderProtocol | None = None,
         dependency_llm: LLMProviderProtocol | None = None,
@@ -624,6 +625,7 @@ class ReviewEngine:
         self.llm = llm
         self.indexing_llm = indexing_llm or llm
         self.security_llm = security_llm or llm
+        self.simplicity_llm = simplicity_llm or llm
         self.verification_llm = verification_llm or self.indexing_llm
         self.summary_llm = summary_llm
         self.dependency_llm = dependency_llm or self.indexing_llm
@@ -635,6 +637,7 @@ class ReviewEngine:
         # Only the latter drives the user-visible "your repo isn't indexed" nudge.
         self._jit_needed = False
         self._index_was_empty = False
+        self._simplicity_ran = False
         self._agentic_source_fetcher: SourceFetcher | None = None
         self._agentic_repo_tree: list[str] = []
 
@@ -645,7 +648,11 @@ class ReviewEngine:
         from mira.fork.attribution import reviewer_attribution
 
         return reviewer_attribution(
-            self.llm, self.security_llm, security_pass=self.config.review.security_pass
+            self.llm,
+            self.security_llm,
+            security_pass=self.config.review.security_pass,
+            simplicity_llm=getattr(self, "simplicity_llm", None),
+            simplicity_pass=bool(getattr(self, "_simplicity_ran", False)),
         )
 
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
@@ -2298,20 +2305,20 @@ class ReviewEngine:
         # Per-chunk executors (fresh per call) so each chunk gets its own
         # 50KB tool-output budget; one shared executor would let an early
         # chunk exhaust the budget and wedge later chunks.
-        _security_executor_factory = None
-        if (
-            self.config.review.security_agentic
-            and self.config.review.agentic_tools
-            and source_fetcher is not None
-        ):
+        _pass_executor_factory = None
+        if self.config.review.agentic_tools and source_fetcher is not None:
             from mira.llm.agentic_tools import AgenticToolExecutor
 
-            def _security_executor_factory() -> AgenticToolExecutor:
+            def _pass_executor_factory() -> AgenticToolExecutor:
                 return AgenticToolExecutor(
                     source_fetcher=source_fetcher,
                     repo_tree=list(repo_tree),
                     changed_paths=[f.path for f in filtered],
                 )
+
+        _security_executor_factory = (
+            _pass_executor_factory if self.config.review.security_agentic else None
+        )
 
         security_task = _asyncio.create_task(
             security_review_pass(
@@ -2384,14 +2391,45 @@ class ReviewEngine:
             else _asyncio.sleep(0, result=[])
         )
 
+        from mira.fork.simplicity_pass import simplicity_review_pass, simplicity_target_files
+
+        self._simplicity_ran = bool(
+            self.config.review.simplicity_pass
+            and not self._security_only
+            and simplicity_target_files(
+                filtered, min_added_lines=self.config.review.simplicity_min_added_lines
+            )
+        )
+        simplicity_task = _asyncio.create_task(
+            simplicity_review_pass(
+                self.llm,
+                filtered,
+                pr_title,
+                simplicity_llm=self.simplicity_llm,
+                min_added_lines=self.config.review.simplicity_min_added_lines,
+                agentic_executor_factory=_pass_executor_factory,
+                max_hops=self.config.review.agentic_max_hops,
+                resolved_threads=resolved_threads,
+                custom_instructions=self.config.review.custom_instructions,
+            )
+            if self._simplicity_ran
+            else _asyncio.sleep(0, result=[])
+        )
+
         (
             chunk_results,
             security_comments,
+            simplicity_comments,
             dependency_comments,
             osv_comments,
             secrets_comments,
         ) = await _asyncio.gather(
-            review_task, security_task, dependency_task, osv_task, secrets_task
+            review_task,
+            security_task,
+            simplicity_task,
+            dependency_task,
+            osv_task,
+            secrets_task,
         )
 
         all_comments: list[ReviewComment] = []
@@ -2422,11 +2460,23 @@ class ReviewEngine:
                 summaries.append(outcome.summary)
 
         security_failures = list(getattr(security_comments, "failures", []) or [])
+        simplicity_failures = list(getattr(simplicity_comments, "failures", []) or [])
         dependency_failures = list(getattr(dependency_comments, "failures", []) or [])
         for failure in security_failures:
             audit.append(
                 {
                     "stage": "security_failed",
+                    "chunk": failure.chunk_index,
+                    "paths": failure.paths,
+                    "reason": failure.reason,
+                    "hops": failure.hops,
+                    "excerpt": failure.excerpt,
+                }
+            )
+        for failure in simplicity_failures:
+            audit.append(
+                {
+                    "stage": "simplicity_failed",
                     "chunk": failure.chunk_index,
                     "paths": failure.paths,
                     "reason": failure.reason,
@@ -2448,6 +2498,11 @@ class ReviewEngine:
 
         audit.append({"stage": "drafted", "chunk": "security", "count": len(security_comments)})
         all_comments.extend(security_comments)
+        if simplicity_comments:
+            audit.append(
+                {"stage": "drafted", "chunk": "simplicity", "count": len(simplicity_comments)}
+            )
+            all_comments.extend(simplicity_comments)
         audit.append({"stage": "drafted", "chunk": "dependency", "count": len(dependency_comments)})
         all_comments.extend(dependency_comments)
         audit.append({"stage": "drafted", "chunk": "osv", "count": len(osv_comments)})
@@ -2615,6 +2670,7 @@ class ReviewEngine:
                 self.llm,
                 self.indexing_llm,
                 self.security_llm,
+                self.simplicity_llm,
                 self.verification_llm,
                 self.summary_llm,
                 self.dependency_llm,

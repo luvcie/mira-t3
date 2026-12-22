@@ -7,7 +7,12 @@ from __future__ import annotations
 
 
 def reviewer_attribution(
-    llm: object, security_llm: object | None, *, security_pass: bool
+    llm: object,
+    security_llm: object | None,
+    *,
+    security_pass: bool,
+    simplicity_llm: object | None = None,
+    simplicity_pass: bool = False,
 ) -> tuple[str, str]:
     """Return (short_primary_label, walkthrough_footer_label) for the models that reviewed."""
     from mira.llm.t3code.cross_model import format_short_model_label
@@ -52,11 +57,16 @@ def reviewer_attribution(
     primary = _extract(llm)
     if not primary:
         return ("", "")
+    parts = [f"Reviewed by {primary}"]
     if security_pass and security_llm is not None:
         sec = _extract(security_llm)
         if sec and sec != primary:
-            return (primary, f"Reviewed by {primary} · Security by {sec}")
-    return (primary, f"Reviewed by {primary}")
+            parts.append(f"Security by {sec}")
+    if simplicity_pass and simplicity_llm is not None:
+        simp = _extract(simplicity_llm)
+        if simp and simp != primary:
+            parts.append(f"Simplicity by {simp}")
+    return (primary, " · ".join(parts))
 
 
 def collect_t3_sessions(stage_llms: list[object | None]) -> list[dict]:

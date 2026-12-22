@@ -495,7 +495,7 @@ def _extract_families_from_matches(
 # Stages that prefer `light_candidates` when configured (falling back to `candidates`).
 _LIGHT_STAGES = frozenset({"indexing", "summary", "dependency"})
 # Adversarial review stages that consider PR authoring model families.
-_ADVERSARIAL_STAGES = frozenset({"review", "security", "verification"})
+_ADVERSARIAL_STAGES = frozenset({"review", "security", "simplicity", "verification"})
 
 
 def select_cross_model_targets(
@@ -691,6 +691,16 @@ def select_cross_model_targets(
             sec = review_cand
         if sec is not None:
             selected["security"] = sec
+
+    if "simplicity" in cm_cfg.stages:
+        simp = _pick_ranked(
+            exclude_families=authoring.all_families,
+            prefer_distinct_family_from=review_family,
+        )
+        if simp is None and review_cand is not None:
+            simp = review_cand
+        if simp is not None:
+            selected["simplicity"] = simp
 
     if "verification" in cm_cfg.stages:
         ver = _pick_ranked(

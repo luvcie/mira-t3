@@ -21,6 +21,7 @@ _CATEGORY_DISPLAY: dict[str, tuple[str, str]] = {
     "race-condition": ("\U0001f3c1", "Race Condition"),
     "resource-leak": ("\U0001f4a7", "Resource Leak"),
     "maintainability": ("\U0001f527", "Refactor suggestion"),
+    "simplicity": ("✂️", "Simplicity"),
     "style": ("\U0001f3a8", "Style"),
     "clarity": ("\U0001f4dd", "Clarity"),
     "configuration": ("⚙️", "Configuration"),

@@ -338,6 +338,13 @@ class ReviewConfig(BaseModel):
     # fetcher — without either, the pass runs the one-shot path unchanged.
     security_agentic: bool = True
 
+    # Run an independent simplicity / anti-over-engineering review pass in
+    # parallel with the main and security passes. Catches dead code, duplicated
+    # repo helpers, single-caller wrappers, unasked options, and trivial deps.
+    # Off by default; opt in via mira.yaml or repo .mira.yaml.
+    simplicity_pass: bool = False
+    simplicity_min_added_lines: int = Field(default=25, ge=0)
+
     # Deterministic CVE check on changed dependency manifests: packages added
     # or version-bumped by the PR are queried against OSV.dev at review time
     # (the background poller only re-scans the repo hourly, post-merge). No
