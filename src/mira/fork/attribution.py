@@ -13,6 +13,7 @@ def reviewer_attribution(
     security_pass: bool,
     simplicity_llm: object | None = None,
     simplicity_pass: bool = False,
+    security_only: bool = False,
 ) -> tuple[str, str]:
     """Return (short_primary_label, walkthrough_footer_label) for the models that reviewed."""
     from mira.llm.t3code.cross_model import format_short_model_label
@@ -57,15 +58,28 @@ def reviewer_attribution(
     primary = _extract(llm)
     if not primary:
         return ("", "")
-    parts = [f"Reviewed by {primary}"]
-    if security_pass and security_llm is not None:
-        sec = _extract(security_llm)
-        if sec and sec != primary:
-            parts.append(f"Security by {sec}")
-    if simplicity_pass and simplicity_llm is not None:
-        simp = _extract(simplicity_llm)
-        if simp and simp != primary:
-            parts.append(f"Simplicity by {simp}")
+
+    passes: list[tuple[str, str]] = []
+    if not security_only:
+        passes.append(("Logic", primary))
+    if security_pass:
+        sec = _extract(security_llm) if security_llm is not None else ""
+        passes.append(("Security", sec or primary))
+    if simplicity_pass:
+        simp = _extract(simplicity_llm) if simplicity_llm is not None else ""
+        passes.append(("Simplicity", simp or primary))
+
+    if len(passes) == 1:
+        only_name, only_model = passes[0]
+        label = (
+            f"Reviewed by {only_model}" if only_name == "Logic" else f"{only_name} by {only_model}"
+        )
+        return (primary, label)
+
+    grouped: dict[str, list[str]] = {}
+    for pass_name, model_label in passes:
+        grouped.setdefault(model_label, []).append(pass_name)
+    parts = [f"{' + '.join(names)} by {model_label}" for model_label, names in grouped.items()]
     return (primary, " · ".join(parts))
 
 

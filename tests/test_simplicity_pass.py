@@ -186,12 +186,13 @@ def test_simplicity_stage_usage_first_routing_and_build_stage_llms() -> None:
     assert built["simplicity_llm"].t3code_purpose == "simplicity"
 
 
-def test_reviewer_attribution_includes_simplicity_only_when_distinct_and_ran() -> None:
+def test_reviewer_attribution_groups_passes_by_model() -> None:
     def _fake(model: str) -> object:
         obj = MagicMock()
         obj.completed_models = [(model, "medium")]
         return obj
 
+    # Logic + Security on same model, Simplicity on a different model.
     primary, footer = reviewer_attribution(
         _fake("antigravity::gemini-4-neon"),
         _fake("antigravity::gemini-4-neon"),
@@ -200,17 +201,36 @@ def test_reviewer_attribution_includes_simplicity_only_when_distinct_and_ran() -
         simplicity_pass=True,
     )
     assert primary == "4 Neon (medium)"
-    assert footer == "Reviewed by 4 Neon (medium) · Simplicity by Opus 5.5 (medium)"
+    assert footer == "Logic + Security by 4 Neon (medium) · Simplicity by Opus 5.5 (medium)"
 
-    # When simplicity_pass did not run, footer must not mention it.
-    _, footer_skipped = reviewer_attribution(
+    # All three passes on the same model still list every pass that ran.
+    _, footer_all_same = reviewer_attribution(
+        _fake("antigravity::gemini-4-neon"),
+        _fake("antigravity::gemini-4-neon"),
+        security_pass=True,
+        simplicity_llm=_fake("antigravity::gemini-4-neon"),
+        simplicity_pass=True,
+    )
+    assert footer_all_same == "Logic + Security + Simplicity by 4 Neon (medium)"
+
+    # Single-pass review stays "Reviewed by ...".
+    _, footer_single = reviewer_attribution(
         _fake("antigravity::gemini-4-neon"),
         None,
         security_pass=False,
         simplicity_llm=_fake("antigravity::claude-opus-5-5"),
         simplicity_pass=False,
     )
-    assert footer_skipped == "Reviewed by 4 Neon (medium)"
+    assert footer_single == "Reviewed by 4 Neon (medium)"
+
+    # Security-only profile names only Security.
+    _, footer_sec_only = reviewer_attribution(
+        _fake("antigravity::gemini-4-neon"),
+        _fake("antigravity::claude-opus-5-5"),
+        security_pass=True,
+        security_only=True,
+    )
+    assert footer_sec_only == "Security by Opus 5.5 (medium)"
 
 
 def test_simplicity_prompt_renders_never_cut_rules() -> None:

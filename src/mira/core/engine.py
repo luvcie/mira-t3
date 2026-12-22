@@ -653,6 +653,7 @@ class ReviewEngine:
             security_pass=self.config.review.security_pass,
             simplicity_llm=getattr(self, "simplicity_llm", None),
             simplicity_pass=bool(getattr(self, "_simplicity_ran", False)),
+            security_only=bool(getattr(self, "_security_only", False)),
         )
 
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
