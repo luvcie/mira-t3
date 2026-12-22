@@ -53,13 +53,15 @@ def _load_thread_blocked() -> dict[str, dict[str, Any]]:
     }
 
 
-def _save_thread_blocked(key: str, entry: dict[str, Any]) -> None:
+def _save_thread_blocked(key: str, entry: dict[str, Any], *, only_if_absent: bool = False) -> None:
     db = _tb_db()
     if db is None:
         return
     try:
         with _thread_blocked_lock:
             entries = _load_thread_blocked()
+            if only_if_absent and key in entries:
+                return
             entries[key] = entry
             db.set_setting(_THREAD_BLOCKED_KEY, json.dumps(entries))
     except Exception as exc:
@@ -469,7 +471,9 @@ async def maybe_recheck_after_thread_dismissal(
         repo_rec = db.get_repo(owner, repo, platform=platform)
     except Exception:
         repo_rec = None
-    is_private = bool(repo_rec.private) if repo_rec is not None else True
+    # Fail closed on missing/failed lookup: treat as public so blast-radius
+    # filtering never exposes private repo names on a public PR.
+    is_private = bool(repo_rec.private) if repo_rec is not None else False
 
     if not _drop_thread_blocked(tb_key, expected_sha=saved_sha):
         return False
@@ -487,7 +491,11 @@ async def maybe_recheck_after_thread_dismissal(
     )
     for attempt in range(1, _RECHECK_MAX_ATTEMPTS + 1):
         if attempt > 1:
-            await asyncio.sleep(_RECHECK_RETRY_SECONDS)
+            try:
+                await asyncio.sleep(_RECHECK_RETRY_SECONDS)
+            except asyncio.CancelledError:
+                _save_thread_blocked(tb_key, saved, only_if_absent=True)
+                raise
             try:
                 latest_pr = await provider.get_pr_info(pr_url)
             except Exception as exc:
@@ -526,6 +534,7 @@ async def maybe_recheck_after_thread_dismissal(
                 on_skip=skipped.append,
             )
         except asyncio.CancelledError:
+            _save_thread_blocked(tb_key, saved, only_if_absent=True)
             raise
         except Exception as exc:
             logger.warning(
@@ -541,6 +550,7 @@ async def maybe_recheck_after_thread_dismissal(
         if not skipped:
             return True
         if SkipReason.BUSY not in skipped:
+            _save_thread_blocked(tb_key, saved, only_if_absent=True)
             return False
         logger.info(
             "Post-dismissal re-review busy on %s (%s) [attempt %d/%d]; retrying",
@@ -556,6 +566,7 @@ async def maybe_recheck_after_thread_dismissal(
         saved_sha[:8],
         _RECHECK_MAX_ATTEMPTS,
     )
+    _save_thread_blocked(tb_key, saved, only_if_absent=True)
     return False
 
 

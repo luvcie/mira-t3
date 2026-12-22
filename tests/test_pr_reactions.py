@@ -1212,7 +1212,7 @@ class TestThreadDismissalRecheck:
             )
         assert attempts == 3
 
-        # If head SHA moves before retry, stop immediately without retrying stale code.
+        # If head SHA moves before retry, stop immediately and do NOT restore stale entry.
         reactions._save_thread_blocked(
             "github:acme/app#1",
             {"head_sha": "sha1", "bot_name": "mira-bot", "saved_at": 1e12},
@@ -1236,6 +1236,34 @@ class TestThreadDismissalRecheck:
                 is False
             )
         assert retry_attempts == 1
+        assert "github:acme/app#1" not in reactions._load_thread_blocked()
+
+        # Exhausted retries restore saved entry (without overwriting newer SHAs),
+        # and missing repo lookup defaults is_private=False (fail-closed for public PRs).
+        provider.head_sha = "sha1"
+        db.repo_private = None
+        reactions._save_thread_blocked(
+            "github:acme/app#1",
+            {"head_sha": "sha1", "bot_name": "mira-bot", "saved_at": 1e12},
+        )
+        seen_private: list[bool] = []
+
+        async def _always_fail(**kwargs: Any) -> None:
+            seen_private.append(kwargs["is_private"])
+            raise RuntimeError("still failing")
+
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch("mira.platforms.handlers.run_pr_review", side_effect=_always_fail),
+        ):
+            assert (
+                await reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider, pr_info=pr_info, bot_name="mira-bot"
+                )
+                is False
+            )
+        assert seen_private == [False, False, False]
+        assert reactions._load_thread_blocked()["github:acme/app#1"]["head_sha"] == "sha1"
 
     @pytest.mark.asyncio
     async def test_disagreement_reply_and_reject_trigger_recheck(self) -> None:
