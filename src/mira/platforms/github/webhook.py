@@ -916,8 +916,6 @@ async def handle_thread_reject(
                 provider=provider,
                 pr_info=pr_info,
                 bot_name=bot_name,
-                actor=actor,
-                user_id=payload["comment"]["user"].get("id"),
                 platform="github",
             )
 

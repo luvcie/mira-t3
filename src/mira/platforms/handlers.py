@@ -631,8 +631,6 @@ async def run_thread_reply(
                 provider=provider,
                 pr_info=pr_info,
                 bot_name=bot_name,
-                actor=actor,
-                user_id=user_id,
                 platform=platform,
             )
 
