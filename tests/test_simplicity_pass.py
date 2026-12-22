@@ -239,6 +239,9 @@ def test_simplicity_prompt_renders_never_cut_rules() -> None:
     assert "Never cut" in joined
     assert "shortcut:" in joined
     assert "src/a.py" in joined
+    assert "file-private / non-exported" in joined
+    assert "grep_repo" in joined
+    assert "Never** flag an exported or public symbol" in joined
 
 
 @pytest.mark.asyncio

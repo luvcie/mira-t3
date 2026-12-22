@@ -21,6 +21,7 @@ from mira.dashboard.models_config import llm_config_for
 from mira.fork.commands import extract_review_profile_command
 from mira.fork.reactions import (
     ReviewReactions,
+    maybe_recheck_after_thread_dismissal,
     maybe_run_auto_merge,
     pr_reaction_ref,
 )
@@ -598,12 +599,13 @@ async def run_thread_reply(
         repo=pr_info.repo,
         user_id=user_id,
     ):
+        resolved_count = 0
         try:
             tid = thread_id
             if tid is None and comment_node_id:
                 tid = await provider.get_thread_id_for_comment(comment_node_id, pr_info)
             if tid:
-                await provider.resolve_threads(pr_info, [tid])
+                resolved_count = await provider.resolve_threads(pr_info, [tid])
         except Exception as exc:
             logger.warning("Failed to resolve disagreement thread: %s", exc)
         try:
@@ -624,6 +626,13 @@ async def run_thread_reply(
                 store.close()
         except Exception as fb_err:
             logger.debug("Failed to record disagreement feedback: %s", fb_err)
+        if resolved_count:
+            await maybe_recheck_after_thread_dismissal(
+                provider=provider,
+                pr_info=pr_info,
+                bot_name=bot_name,
+                platform=platform,
+            )
 
     logger.info("Thread reply (%s) on %s: %s", intent, pr_info.url, reply_text[:80])
 

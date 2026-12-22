@@ -7,11 +7,93 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import threading
 import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_THREAD_BLOCKED_KEY = "fork.thread_blocked_reviews"
+_THREAD_BLOCKED_MAX_AGE_SECONDS = 72 * 3600
+_thread_blocked_lock = threading.Lock()
+
+
+def _tb_db() -> Any:
+    from mira.dashboard.api import _app_db
+
+    return _app_db
+
+
+def _thread_blocked_key(platform: str, owner: str, repo: str, number: int) -> str:
+    return f"{platform}:{owner}/{repo}#{number}".lower()
+
+
+def _load_thread_blocked(*, now: float | None = None) -> dict[str, dict[str, Any]]:
+    db = _tb_db()
+    if db is None:
+        return {}
+    now_ts = time.time() if now is None else now
+    try:
+        raw = json.loads(db.get_setting(_THREAD_BLOCKED_KEY) or "{}")
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k): dict(v)
+        for k, v in raw.items()
+        if isinstance(v, dict)
+        and isinstance(v.get("saved_at"), (int, float))
+        and (now_ts - float(v["saved_at"])) <= _THREAD_BLOCKED_MAX_AGE_SECONDS
+    }
+
+
+def _save_thread_blocked(key: str, entry: dict[str, Any]) -> None:
+    db = _tb_db()
+    if db is None:
+        return
+    try:
+        with _thread_blocked_lock:
+            entries = _load_thread_blocked()
+            entries[key] = entry
+            db.set_setting(_THREAD_BLOCKED_KEY, json.dumps(entries))
+    except Exception as exc:
+        logger.debug("Could not save thread-blocked review %s: %s", key, exc)
+
+
+def _drop_thread_blocked(key: str) -> None:
+    db = _tb_db()
+    if db is None:
+        return
+    try:
+        with _thread_blocked_lock:
+            entries = _load_thread_blocked()
+            if entries.pop(key, None) is not None:
+                db.set_setting(_THREAD_BLOCKED_KEY, json.dumps(entries))
+    except Exception as exc:
+        logger.debug("Could not drop thread-blocked review %s: %s", key, exc)
+
+
+def _is_thread_blocked_review(result: Any, *, head_sha: str) -> bool:
+    """Return True when a complete review was held back only by open findings/threads."""
+    if not head_sha:
+        return False
+    if (
+        getattr(result, "failed_chunks", None)
+        or getattr(result, "security_failures", None)
+        or getattr(result, "unverified_findings", None)
+    ):
+        return False
+    wt = getattr(result, "walkthrough", None)
+    if wt is None:
+        return False
+    cs = getattr(wt, "confidence_score", None)
+    label = str(getattr(cs, "label", "") or "")
+    comments = getattr(result, "comments", None) or []
+    key_issues = getattr(result, "key_issues", None) or []
+    return bool(comments or key_issues or label == "Earlier findings still open")
 
 
 def review_outcome_reaction(result: Any) -> str | None:
@@ -175,6 +257,8 @@ async def maybe_run_auto_merge(
 
     # The newest evaluation owns the PR: drop any wait still holding an older review result.
     key = f"{platform}:{owner}/{repo}#{number}"
+    tb_key = _thread_blocked_key(platform, owner, repo, number)
+    _drop_thread_blocked(tb_key)
     token = object()
     _ci_generation[key] = token
     previous = _ci_waits.pop(key, None)
@@ -278,7 +362,136 @@ async def maybe_run_auto_merge(
 
         task.add_done_callback(_forget)
     else:
+        if (
+            not outcome.merged
+            and not outcome.ci_pending
+            and is_current()
+            and _is_thread_blocked_review(result, head_sha=head_sha)
+        ):
+            _save_thread_blocked(
+                tb_key,
+                {
+                    "head_sha": head_sha,
+                    "reviewer_label": str(getattr(result, "reviewer_label", "") or ""),
+                    "bot_name": bot_name,
+                    "saved_at": time.time(),
+                },
+            )
         release()
+
+
+async def maybe_recheck_after_thread_dismissal(
+    *,
+    provider: Any,
+    pr_info: Any,
+    bot_name: str,
+    platform: str = "github",
+) -> bool:
+    """Re-evaluate reactions and auto-merge when the last open bot thread is dismissed.
+
+    Runs only if the latest review on this exact head SHA was complete and held
+    back solely by open findings/threads, and only after verifying zero
+    unresolved bot threads remain on the live PR.
+    """
+    owner, repo, number = pr_info.owner, pr_info.repo, pr_info.number
+    tb_key = _thread_blocked_key(platform, owner, repo, number)
+    with _thread_blocked_lock:
+        saved = _load_thread_blocked().get(tb_key)
+    if not saved:
+        return False
+
+    saved_sha = str(saved.get("head_sha") or "")
+    if not saved_sha:
+        _drop_thread_blocked(tb_key)
+        return False
+
+    from mira.config import load_config
+    from mira.core.review_status import tracker as review_tracker
+
+    repo_full_lower = f"{owner}/{repo}".lower()
+    if any(
+        j.repo.lower() == repo_full_lower and j.pr_number == number
+        for j in review_tracker.get_active()
+    ):
+        return False
+
+    try:
+        unresolved = await provider.get_unresolved_bot_threads(pr_info, bot_name)
+    except Exception as exc:
+        logger.debug(
+            "Could not check unresolved threads after dismissal on %s: %s", pr_info.url, exc
+        )
+        return False
+    if unresolved:
+        return False
+
+    try:
+        live_pr = await provider.get_pr_info(pr_info.url)
+    except Exception as exc:
+        logger.debug("Could not fetch live PR after dismissal on %s: %s", pr_info.url, exc)
+        return False
+    if not live_pr.head_sha or live_pr.head_sha != saved_sha:
+        _drop_thread_blocked(tb_key)
+        return False
+
+    db = _tb_db()
+    if db is not None:
+        try:
+            last_sha = db.get_last_reviewed_sha(platform, owner, repo, number)
+        except Exception:
+            last_sha = ""
+        if last_sha and last_sha != saved_sha:
+            _drop_thread_blocked(tb_key)
+            return False
+
+    _drop_thread_blocked(tb_key)
+    config = load_config()
+    from mira.models import ReviewResult, WalkthroughConfidenceScore, WalkthroughResult
+
+    clean_result = ReviewResult(
+        walkthrough=WalkthroughResult(
+            confidence_score=WalkthroughConfidenceScore(
+                score=5,
+                label="No issues to flag",
+                reason="All earlier review threads have been resolved.",
+            )
+        ),
+        reviewer_label=str(saved.get("reviewer_label") or ""),
+    )
+    pr_ref = pr_reaction_ref(
+        owner,
+        repo,
+        number,
+        live_pr.url or pr_info.url,
+        pr_title=live_pr.title,
+        head_sha=saved_sha,
+        head_branch=live_pr.head_branch,
+    )
+    await react_review_finished(
+        provider,
+        pr_ref,
+        clean_result,
+        bot_name=bot_name,
+        enabled=config.review.pr_reactions is True,
+    )
+    logger.info(
+        "All bot threads resolved on %s (%s); re-evaluating auto-merge",
+        pr_ref.url,
+        saved_sha[:8],
+    )
+    await maybe_run_auto_merge(
+        config=config,
+        provider=provider,
+        owner=owner,
+        repo=repo,
+        number=number,
+        pr_url=pr_ref.url,
+        head_sha=saved_sha,
+        result=clean_result,
+        bot_name=str(saved.get("bot_name") or bot_name),
+        platform=platform,
+    )
+    return True
 
 
 class ReviewReactions:
