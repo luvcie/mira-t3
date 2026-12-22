@@ -1265,6 +1265,31 @@ class TestThreadDismissalRecheck:
         assert seen_private == [False, False, False]
         assert reactions._load_thread_blocked()["github:acme/app#1"]["head_sha"] == "sha1"
 
+        # Cancellation during retry get_pr_info restores saved entry and re-raises.
+        pr_info_calls = 0
+
+        class _CancelOnRetryProvider(_DismissalProvider):
+            async def get_pr_info(self, pr_url: str) -> PRInfo:
+                nonlocal pr_info_calls
+                pr_info_calls += 1
+                if pr_info_calls >= 2:
+                    raise asyncio.CancelledError()
+                return await super().get_pr_info(pr_url)
+
+        cancel_provider = _CancelOnRetryProvider(head_sha="sha1", unresolved=[])
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch(
+                "mira.platforms.handlers.run_pr_review",
+                AsyncMock(side_effect=RuntimeError("transient")),
+            ),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await reactions.maybe_recheck_after_thread_dismissal(
+                provider=cancel_provider, pr_info=pr_info, bot_name="mira-bot"
+            )
+        assert reactions._load_thread_blocked()["github:acme/app#1"]["head_sha"] == "sha1"
+
     @pytest.mark.asyncio
     async def test_disagreement_reply_and_reject_trigger_recheck(self) -> None:
         import json

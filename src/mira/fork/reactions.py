@@ -489,18 +489,50 @@ async def maybe_recheck_after_thread_dismissal(
         pr_url,
         saved_sha[:8],
     )
-    for attempt in range(1, _RECHECK_MAX_ATTEMPTS + 1):
-        if attempt > 1:
-            try:
+    try:
+        for attempt in range(1, _RECHECK_MAX_ATTEMPTS + 1):
+            if attempt > 1:
                 await asyncio.sleep(_RECHECK_RETRY_SECONDS)
-            except asyncio.CancelledError:
-                _save_thread_blocked(tb_key, saved, only_if_absent=True)
-                raise
+                try:
+                    latest_pr = await provider.get_pr_info(pr_url)
+                except Exception as exc:
+                    logger.warning(
+                        "Post-dismissal re-review check failed for %s (%s) [attempt %d/%d]: %s",
+                        pr_url,
+                        saved_sha[:8],
+                        attempt,
+                        _RECHECK_MAX_ATTEMPTS,
+                        exc,
+                    )
+                    continue
+                if latest_pr.head_sha != saved_sha:
+                    logger.info(
+                        "Stopping post-dismissal re-review for %s: head moved from %s to %s",
+                        pr_url,
+                        saved_sha[:8],
+                        (latest_pr.head_sha or "?")[:8],
+                    )
+                    return False
+
+            skipped: list[SkipReason] = []
             try:
-                latest_pr = await provider.get_pr_info(pr_url)
+                await run_pr_review(
+                    provider=provider,
+                    owner=owner,
+                    repo=repo,
+                    number=number,
+                    pr_url=pr_url,
+                    is_private=is_private,
+                    bot_name=effective_bot_name,
+                    platform=platform,
+                    pr_title=pr_title,
+                    head_sha=saved_sha,
+                    head_branch=head_branch,
+                    on_skip=skipped.append,
+                )
             except Exception as exc:
                 logger.warning(
-                    "Post-dismissal re-review check failed for %s (%s) [attempt %d/%d]: %s",
+                    "Post-dismissal re-review failed for %s (%s) [attempt %d/%d]: %s",
                     pr_url,
                     saved_sha[:8],
                     attempt,
@@ -508,57 +540,22 @@ async def maybe_recheck_after_thread_dismissal(
                     exc,
                 )
                 continue
-            if latest_pr.head_sha != saved_sha:
-                logger.info(
-                    "Stopping post-dismissal re-review for %s: head moved from %s to %s",
-                    pr_url,
-                    saved_sha[:8],
-                    (latest_pr.head_sha or "?")[:8],
-                )
-                return False
 
-        skipped: list[SkipReason] = []
-        try:
-            await run_pr_review(
-                provider=provider,
-                owner=owner,
-                repo=repo,
-                number=number,
-                pr_url=pr_url,
-                is_private=is_private,
-                bot_name=effective_bot_name,
-                platform=platform,
-                pr_title=pr_title,
-                head_sha=saved_sha,
-                head_branch=head_branch,
-                on_skip=skipped.append,
-            )
-        except asyncio.CancelledError:
-            _save_thread_blocked(tb_key, saved, only_if_absent=True)
-            raise
-        except Exception as exc:
-            logger.warning(
-                "Post-dismissal re-review failed for %s (%s) [attempt %d/%d]: %s",
+            if not skipped:
+                return True
+            if SkipReason.BUSY not in skipped:
+                _save_thread_blocked(tb_key, saved, only_if_absent=True)
+                return False
+            logger.info(
+                "Post-dismissal re-review busy on %s (%s) [attempt %d/%d]; retrying",
                 pr_url,
                 saved_sha[:8],
                 attempt,
                 _RECHECK_MAX_ATTEMPTS,
-                exc,
             )
-            continue
-
-        if not skipped:
-            return True
-        if SkipReason.BUSY not in skipped:
-            _save_thread_blocked(tb_key, saved, only_if_absent=True)
-            return False
-        logger.info(
-            "Post-dismissal re-review busy on %s (%s) [attempt %d/%d]; retrying",
-            pr_url,
-            saved_sha[:8],
-            attempt,
-            _RECHECK_MAX_ATTEMPTS,
-        )
+    except asyncio.CancelledError:
+        _save_thread_blocked(tb_key, saved, only_if_absent=True)
+        raise
 
     logger.warning(
         "Post-dismissal re-review gave up on %s (%s) after %d attempts",
