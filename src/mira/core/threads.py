@@ -12,8 +12,8 @@ from mira.providers.formatting import parse_bot_comment_metadata
 
 logger = logging.getLogger(__name__)
 
-_MAX_FULL_FILE_LINES = 500
-_LARGE_FILE_CONTEXT_LINES = 50  # ±50 lines = 100-line window
+_MAX_FULL_FILE_LINES = 1000
+_LARGE_FILE_CONTEXT_LINES = 100  # ±100 lines = 200-line window
 
 
 def short_thread_description(body: str) -> str:

@@ -1675,7 +1675,7 @@ class TestThreadResolution:
         sample_llm_response_text: str,
         provider_with_threads: AsyncMock,
     ):
-        """Small files (<= 500 lines) pass full content to verify-fixes prompt."""
+        """Small files (<= 1000 lines) pass full content to verify-fixes prompt."""
         small_content = "line\n" * 100  # 100 lines — well under threshold
         provider_with_threads.get_file_content = AsyncMock(return_value=small_content)
 
