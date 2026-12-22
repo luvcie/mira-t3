@@ -49,7 +49,7 @@ llm:
     # and Grok; never posts author models on GitHub).
     # cross_model:
     #   enabled: true
-    #   stages: [review, security, verification, summary, dependency, indexing, chat]
+    #   stages: [review, security, simplicity, verification, summary, dependency, indexing, chat]
     #   usage_probes: true
     #   usage_cache_ttl_seconds: 300
     #   max_usage_percent: 85

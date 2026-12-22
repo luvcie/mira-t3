@@ -1040,9 +1040,17 @@ async def self_critique(
         "that is `proven` even though the effect on callers or tests is "
         "inferred. Reserve `plausible` for comments whose claimed behaviour "
         "itself, not merely its impact, depends on code you cannot see.\n\n"
-        + rules_block
-        + "## Draft comments\n\n"
-        + "\n".join(draft_lines)
+        "Two anti-bloat / anti-tug-of-war rules:\n"
+        "- For `simplicity` comments: grade `unsupported` if the proposed "
+        "removal would drop trust-boundary validation, security hardening, "
+        "data-loss error handling, or a documented `shortcut:`/`ponytail:` "
+        "decision, or if the shown code does not support the claim that the "
+        "code is dead or duplicated.\n"
+        "- For defensive-coding comments (any category): grade `unsupported` "
+        "if the comment asks to add speculative guards solely for impossible "
+        "or manually corrupted internal state that only this application "
+        "writes, rather than a realistic caller, user, or external input "
+        "failure.\n\n" + rules_block + "## Draft comments\n\n" + "\n".join(draft_lines)
     )
 
     critic_llm = indexing_llm or _indexing_llm(llm)

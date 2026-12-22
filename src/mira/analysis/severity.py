@@ -69,8 +69,14 @@ def classify_severity(comment: ReviewComment) -> ReviewComment:
     - Exploitable vulnerabilities (injection, RCE, etc.) get upgraded to BLOCKER
     - Security smells (hardcoded keys, etc.) are capped at WARNING
     - General security issues get upgraded to at least WARNING
+    - Simplicity findings stay capped at WARNING (never BLOCKER or style-downgraded)
     - Pure style issues get downgraded to at most NITPICK
     """
+    if comment.category == "simplicity":
+        if comment.severity > Severity.WARNING:
+            return replace(comment, severity=Severity.WARNING)
+        return comment
+
     text = f"{comment.title} {comment.body}".lower()
     is_security = comment.category == "security"
 

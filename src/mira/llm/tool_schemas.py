@@ -42,6 +42,7 @@ SUBMIT_REVIEW_TOOL = {
                                     "race-condition",
                                     "resource-leak",
                                     "maintainability",
+                                    "simplicity",
                                     "clarity",
                                     "configuration",
                                     "other",
