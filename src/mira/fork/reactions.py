@@ -30,14 +30,15 @@ def _thread_blocked_key(platform: str, owner: str, repo: str, number: int) -> st
     return f"{platform}:{owner}/{repo}#{number}".lower()
 
 
-def _load_thread_blocked(*, now: float | None = None) -> dict[str, dict[str, Any]]:
+def _load_thread_blocked() -> dict[str, dict[str, Any]]:
     db = _tb_db()
     if db is None:
         return {}
-    now_ts = time.time() if now is None else now
+    now_ts = time.time()
     try:
         raw = json.loads(db.get_setting(_THREAD_BLOCKED_KEY) or "{}")
-    except (ValueError, TypeError):
+    except Exception as exc:
+        logger.debug("Could not load thread-blocked reviews: %s", exc)
         return {}
     if not isinstance(raw, dict):
         return {}
@@ -50,30 +51,39 @@ def _load_thread_blocked(*, now: float | None = None) -> dict[str, dict[str, Any
     }
 
 
-def _save_thread_blocked(key: str, entry: dict[str, Any]) -> None:
+def _save_thread_blocked(key: str, entry: dict[str, Any], *, only_if_absent: bool = False) -> None:
     db = _tb_db()
     if db is None:
         return
     try:
         with _thread_blocked_lock:
             entries = _load_thread_blocked()
+            if only_if_absent and key in entries:
+                return
             entries[key] = entry
             db.set_setting(_THREAD_BLOCKED_KEY, json.dumps(entries))
     except Exception as exc:
         logger.debug("Could not save thread-blocked review %s: %s", key, exc)
 
 
-def _drop_thread_blocked(key: str) -> None:
+def _drop_thread_blocked(key: str, *, expected_sha: str | None = None) -> bool:
     db = _tb_db()
     if db is None:
-        return
+        return False
     try:
         with _thread_blocked_lock:
             entries = _load_thread_blocked()
-            if entries.pop(key, None) is not None:
-                db.set_setting(_THREAD_BLOCKED_KEY, json.dumps(entries))
+            existing = entries.get(key)
+            if existing is None:
+                return False
+            if expected_sha is not None and str(existing.get("head_sha") or "") != expected_sha:
+                return False
+            entries.pop(key, None)
+            db.set_setting(_THREAD_BLOCKED_KEY, json.dumps(entries))
+            return True
     except Exception as exc:
         logger.debug("Could not drop thread-blocked review %s: %s", key, exc)
+        return False
 
 
 def _is_thread_blocked_review(result: Any, *, head_sha: str) -> bool:
@@ -372,7 +382,6 @@ async def maybe_run_auto_merge(
                 tb_key,
                 {
                     "head_sha": head_sha,
-                    "reviewer_label": str(getattr(result, "reviewer_label", "") or ""),
                     "bot_name": bot_name,
                     "saved_at": time.time(),
                 },
@@ -385,13 +394,17 @@ async def maybe_recheck_after_thread_dismissal(
     provider: Any,
     pr_info: Any,
     bot_name: str,
+    actor: str = "",
+    user_id: int | str | None = None,
     platform: str = "github",
 ) -> bool:
-    """Re-evaluate reactions and auto-merge when the last open bot thread is dismissed.
+    """Trigger a fresh re-review when the last open bot thread is dismissed.
 
     Runs only if the latest review on this exact head SHA was complete and held
-    back solely by open findings/threads, and only after verifying zero
-    unresolved bot threads remain on the live PR.
+    back by open findings/threads, zero unresolved bot threads remain on the
+    live PR, and the DB confirms this head SHA is still the last reviewed SHA.
+    Instead of synthesizing a passing score, delegates to ``run_pr_command``
+    so a genuine review updates the walkthrough, reaction, and auto-merge gate.
     """
     owner, repo, number = pr_info.owner, pr_info.repo, pr_info.number
     tb_key = _thread_blocked_key(platform, owner, repo, number)
@@ -402,10 +415,11 @@ async def maybe_recheck_after_thread_dismissal(
 
     saved_sha = str(saved.get("head_sha") or "")
     if not saved_sha:
-        _drop_thread_blocked(tb_key)
+        _drop_thread_blocked(tb_key, expected_sha="")
         return False
 
-    from mira.config import load_config
+    effective_bot_name = str(saved.get("bot_name") or bot_name)
+
     from mira.core.review_status import tracker as review_tracker
 
     repo_full_lower = f"{owner}/{repo}".lower()
@@ -416,7 +430,7 @@ async def maybe_recheck_after_thread_dismissal(
         return False
 
     try:
-        unresolved = await provider.get_unresolved_bot_threads(pr_info, bot_name)
+        unresolved = await provider.get_unresolved_bot_threads(pr_info, effective_bot_name)
     except Exception as exc:
         logger.debug(
             "Could not check unresolved threads after dismissal on %s: %s", pr_info.url, exc
@@ -431,66 +445,66 @@ async def maybe_recheck_after_thread_dismissal(
         logger.debug("Could not fetch live PR after dismissal on %s: %s", pr_info.url, exc)
         return False
     if not live_pr.head_sha or live_pr.head_sha != saved_sha:
-        _drop_thread_blocked(tb_key)
+        _drop_thread_blocked(tb_key, expected_sha=saved_sha)
         return False
 
     db = _tb_db()
-    if db is not None:
-        try:
-            last_sha = db.get_last_reviewed_sha(platform, owner, repo, number)
-        except Exception:
-            last_sha = ""
-        if last_sha and last_sha != saved_sha:
-            _drop_thread_blocked(tb_key)
-            return False
+    if db is None:
+        return False
+    try:
+        last_sha = db.get_last_reviewed_sha(owner, repo, number, platform=platform)
+    except Exception as exc:
+        logger.debug("Could not read last_reviewed_sha after dismissal on %s: %s", pr_info.url, exc)
+        return False
+    if not last_sha:
+        return False
+    if last_sha != saved_sha:
+        _drop_thread_blocked(tb_key, expected_sha=saved_sha)
+        return False
 
-    _drop_thread_blocked(tb_key)
-    config = load_config()
-    from mira.models import ReviewResult, WalkthroughConfidenceScore, WalkthroughResult
+    if not _drop_thread_blocked(tb_key, expected_sha=saved_sha):
+        return False
 
-    clean_result = ReviewResult(
-        walkthrough=WalkthroughResult(
-            confidence_score=WalkthroughConfidenceScore(
-                score=5,
-                label="No issues to flag",
-                reason="All earlier review threads have been resolved.",
-            )
-        ),
-        reviewer_label=str(saved.get("reviewer_label") or ""),
-    )
-    pr_ref = pr_reaction_ref(
-        owner,
-        repo,
-        number,
-        live_pr.url or pr_info.url,
-        pr_title=live_pr.title,
-        head_sha=saved_sha,
-        head_branch=live_pr.head_branch,
-    )
-    await react_review_finished(
-        provider,
-        pr_ref,
-        clean_result,
-        bot_name=bot_name,
-        enabled=config.review.pr_reactions is True,
-    )
+    from mira.platforms.handlers import run_pr_command
+    from mira.platforms.webhook_skips import SkipReason
+
+    pr_url = live_pr.url or pr_info.url
     logger.info(
-        "All bot threads resolved on %s (%s); re-evaluating auto-merge",
-        pr_ref.url,
+        "All bot threads resolved on %s (%s); triggering fresh re-review",
+        pr_url,
         saved_sha[:8],
     )
-    await maybe_run_auto_merge(
-        config=config,
-        provider=provider,
-        owner=owner,
-        repo=repo,
-        number=number,
-        pr_url=pr_ref.url,
-        head_sha=saved_sha,
-        result=clean_result,
-        bot_name=str(saved.get("bot_name") or bot_name),
-        platform=platform,
-    )
+    skipped: list[SkipReason] = []
+    try:
+        await run_pr_command(
+            provider=provider,
+            owner=owner,
+            repo=repo,
+            number=number,
+            pr_url=pr_url,
+            question="review",
+            actor=actor,
+            bot_name=effective_bot_name,
+            platform=platform,
+            pr_title=live_pr.title or pr_info.title,
+            user_id=user_id,
+            on_skip=skipped.append,
+        )
+    except asyncio.CancelledError:
+        _save_thread_blocked(tb_key, saved, only_if_absent=True)
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Post-dismissal re-review failed for %s (%s): %s",
+            pr_url,
+            saved_sha[:8],
+            exc,
+        )
+        _save_thread_blocked(tb_key, saved, only_if_absent=True)
+        return False
+    if skipped:
+        _save_thread_blocked(tb_key, saved, only_if_absent=True)
+        return False
     return True
 
 

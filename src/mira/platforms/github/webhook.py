@@ -909,13 +909,15 @@ async def handle_thread_reject(
         except Exception as fb_err:
             logger.debug("Failed to record feedback: %s", fb_err)
 
-        if resolved:
+        if resolved and payload.get("pull_request", {}).get("state", "open") == "open":
             from mira.fork.reactions import maybe_recheck_after_thread_dismissal
 
             await maybe_recheck_after_thread_dismissal(
                 provider=provider,
                 pr_info=pr_info,
                 bot_name=bot_name,
+                actor=actor,
+                user_id=payload["comment"]["user"].get("id"),
                 platform="github",
             )
 
