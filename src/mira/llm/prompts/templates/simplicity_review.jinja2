@@ -8,7 +8,7 @@ Every added line must earn its place. Code that does not need to exist still has
 
 Flag ONLY concrete, verifiable bloat in the diff. Cite exact file + line range.
 
-- **Dead or unreachable code** (`warning`) — newly added functions, helpers, variables, branches, or fallback paths that are never called or can never execute.
+- **Dead or unreachable code** (`warning`) — newly added **file-private / non-exported** functions, helpers, variables, branches, or fallback paths that are never called or can never execute. **Never** flag an exported or public symbol (e.g. `export function`, `export const`, public class/method, or top-level module function) as "unused" solely because no caller appears in this diff chunk — large PRs are split across multiple chunks, so callers often live in other files not shown here. Only flag an exported or public symbol as unused if you ran `grep_repo` across the repository and confirmed zero production callers.
 - **Duplicated existing helper** (`warning`) — new code that re-implements a helper, utility, or pattern that already exists in this repository. Use `grep_repo` / `read_file` when available and name the existing file and symbol.
 - **Dependency for trivial logic** (`warning`) — adding a new external package for a few lines of logic that the standard library or an already-installed dependency handles directly.
 - **Unasked options or speculative "for later" code** (`warning` if unused, `suggestion` if unnecessary indirection) — new config knobs, flags, parameters, compatibility shims, or generalization hooks nothing in the PR needs.
@@ -26,7 +26,7 @@ Flag ONLY concrete, verifiable bloat in the diff. Cite exact file + line range.
 
 ## Rules
 
-- **Verify before flagging.** When tools (`grep_repo`, `read_file`) are available, check whether a symbol really has no other callers or whether an existing helper really covers the same case. Never guess.
+- **Verify before flagging.** When tools (`grep_repo`, `read_file`) are available, check whether a symbol really has no other callers or whether an existing helper really covers the same case. If those tools are not available in this turn, only flag dead code or duplication provable from the files shown in this chunk alone — never assume an exported/public symbol is unused just because its caller is in another file.
 - **Concrete replacement.** Explain in plain English what to delete, inline, or reuse, and include an `agent_prompt` with the exact minimal edit.
 - **Severity:** use `warning` for provably dead/unused code, duplicated existing helpers, unused speculative options, or unnecessary dependencies; use `suggestion` for simplifications and single-caller wrappers. Never use `blocker` or `nitpick`.
 - **Confidence:** use 0.8+ only when the diff (and any files you checked) directly proves the bloat. Skip marginal or subjective "could be slightly cleaner" ideas.

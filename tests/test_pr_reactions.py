@@ -806,3 +806,578 @@ async def test_cancelled_evaluation_keeps_no_generation_entry() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
     assert "github:acme/cancel#10" not in reactions._ci_generation
+
+
+class _FakeSettingsDB:
+    def __init__(
+        self,
+        *,
+        last_sha: str = "abc123",
+        fail_last_sha: bool = False,
+        fail_get_setting: bool = False,
+        repo_private: bool | None = False,
+    ) -> None:
+        self.settings: dict[str, str] = {}
+        self.last_sha = last_sha
+        self.fail_last_sha = fail_last_sha
+        self.fail_get_setting = fail_get_setting
+        self.repo_private = repo_private
+        self.last_sha_calls: list[tuple[str, str, int, str]] = []
+        self.set_calls: int = 0
+
+    def get_setting(self, key: str) -> str | None:
+        if self.fail_get_setting:
+            raise RuntimeError("db read failed")
+        return self.settings.get(key)
+
+    def set_setting(self, key: str, value: str) -> None:
+        self.set_calls += 1
+        self.settings[key] = value
+
+    def get_last_reviewed_sha(
+        self, owner: str, repo: str, pr_number: int, platform: str = "github"
+    ) -> str:
+        self.last_sha_calls.append((owner, repo, pr_number, platform))
+        if self.fail_last_sha:
+            raise RuntimeError("db unavailable")
+        return self.last_sha
+
+    def get_repo(self, owner: str, repo: str, platform: str = "github") -> Any:
+        if self.repo_private is None:
+            return None
+        return MagicMock(private=self.repo_private)
+
+
+class _DismissalProvider(_RecordingProvider):
+    def __init__(self, *, head_sha: str = "abc123", unresolved: list[Any] | None = None) -> None:
+        super().__init__()
+        self.head_sha = head_sha
+        self.unresolved = list(unresolved or [])
+        self.resolved_ids: list[str] = []
+        self.unresolved_bot_logins: list[str | None] = []
+
+    async def get_unresolved_bot_threads(
+        self, pr_info: PRInfo, bot_login: str | None = None
+    ) -> list[Any]:
+        self.unresolved_bot_logins.append(bot_login)
+        return list(self.unresolved)
+
+    async def get_pr_info(self, pr_url: str) -> PRInfo:
+        return PRInfo(
+            title="PR",
+            description="",
+            base_branch="main",
+            head_branch="feat",
+            url=pr_url,
+            number=1,
+            owner="acme",
+            repo="app",
+            head_sha=self.head_sha,
+        )
+
+    async def resolve_threads(self, pr_info: PRInfo, thread_ids: list[str]) -> int:
+        self.resolved_ids.extend(thread_ids)
+        return len(thread_ids)
+
+    async def reply_to_review_comment(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+class TestThreadDismissalRecheck:
+    @pytest.mark.asyncio
+    async def test_records_thread_blocked_only_for_complete_finding_blocked_reviews(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mira.fork import reactions
+
+        db = _FakeSettingsDB()
+        monkeypatch.setattr(reactions, "_tb_db", lambda: db)
+        cfg = MiraConfig(auto_merge=AutoMergeConfig(enabled=True))
+        not_merged = AutoMergeOutcome(eligible=False, reason="confidence score 4/5")
+
+        blocked = _result(4, comments=[_comment(Severity.WARNING)])
+        with patch("mira.core.auto_merge.maybe_auto_merge", AsyncMock(return_value=not_merged)):
+            await reactions.maybe_run_auto_merge(
+                config=cfg,
+                provider=_DismissalProvider(),
+                owner="acme",
+                repo="app",
+                number=1,
+                pr_url="https://github.com/acme/app/pull/1",
+                head_sha="abc123",
+                result=blocked,
+                bot_name="mira-bot",
+                platform="github",
+            )
+        saved = reactions._load_thread_blocked()
+        assert saved["github:acme/app#1"]["head_sha"] == "abc123"
+        assert saved["github:acme/app#1"]["bot_name"] == "mira-bot"
+
+        # Incomplete review (failed chunk) must NOT be saved (and drops prior entry).
+        incomplete = _result(
+            4,
+            comments=[_comment(Severity.WARNING)],
+            failed_chunks=[ChunkFailure(chunk_index=0)],
+        )
+        with patch("mira.core.auto_merge.maybe_auto_merge", AsyncMock(return_value=not_merged)):
+            await reactions.maybe_run_auto_merge(
+                config=cfg,
+                provider=_DismissalProvider(),
+                owner="acme",
+                repo="app",
+                number=1,
+                pr_url="https://github.com/acme/app/pull/1",
+                head_sha="abc123",
+                result=incomplete,
+                bot_name="mira-bot",
+                platform="github",
+            )
+        assert "github:acme/app#1" not in reactions._load_thread_blocked()
+
+        # Clean 5/5 review blocked by something else (e.g. failed CI) must NOT be saved.
+        with patch("mira.core.auto_merge.maybe_auto_merge", AsyncMock(return_value=not_merged)):
+            await reactions.maybe_run_auto_merge(
+                config=cfg,
+                provider=_DismissalProvider(),
+                owner="acme",
+                repo="app",
+                number=1,
+                pr_url="https://github.com/acme/app/pull/1",
+                head_sha="abc123",
+                result=_result(5),
+                bot_name="mira-bot",
+                platform="github",
+            )
+        assert "github:acme/app#1" not in reactions._load_thread_blocked()
+
+    @pytest.mark.asyncio
+    async def test_recheck_triggers_automatic_review_using_saved_bot_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mira.fork import reactions
+
+        db = _FakeSettingsDB(last_sha="abc123", repo_private=True)
+        monkeypatch.setattr(reactions, "_tb_db", lambda: db)
+        cfg = MiraConfig(
+            review=ReviewConfig(pr_reactions=True),
+            auto_merge=AutoMergeConfig(enabled=True, repos=["acme/app"]),
+        )
+        provider = _DismissalProvider(head_sha="abc123", unresolved=[])
+        pr_info = await provider.get_pr_info("https://github.com/acme/app/pull/1")
+
+        # Seed a thread-blocked review saved under "saved-reviewer-bot".
+        blocked = _result(4, comments=[_comment(Severity.WARNING)])
+        with patch(
+            "mira.core.auto_merge.maybe_auto_merge",
+            AsyncMock(return_value=AutoMergeOutcome(eligible=False, reason="4/5")),
+        ):
+            await reactions.maybe_run_auto_merge(
+                config=cfg,
+                provider=provider,
+                owner="acme",
+                repo="app",
+                number=1,
+                pr_url=pr_info.url,
+                head_sha="abc123",
+                result=blocked,
+                bot_name="saved-reviewer-bot",
+                platform="github",
+            )
+
+        run_review_mock = AsyncMock()
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch("mira.platforms.handlers.run_pr_review", run_review_mock),
+        ):
+            ran = await reactions.maybe_recheck_after_thread_dismissal(
+                provider=provider,
+                pr_info=pr_info,
+                bot_name="caller-bot",
+                platform="github",
+            )
+
+        assert ran is True
+        assert db.last_sha_calls == [("acme", "app", 1, "github")]
+        assert provider.unresolved_bot_logins == ["saved-reviewer-bot"]
+        run_review_mock.assert_awaited_once()
+        call_kwargs = run_review_mock.await_args.kwargs
+        assert call_kwargs["bot_name"] == "saved-reviewer-bot"
+        assert call_kwargs["head_sha"] == "abc123"
+        assert call_kwargs["is_private"] is True
+        assert call_kwargs["pr_url"] == pr_info.url
+        assert "github:acme/app#1" not in reactions._load_thread_blocked()
+
+    @pytest.mark.asyncio
+    async def test_load_failure_aborts_writes_without_wiping_other_entries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mira.fork import reactions
+
+        db = _FakeSettingsDB(last_sha="abc123")
+        monkeypatch.setattr(reactions, "_tb_db", lambda: db)
+        reactions._save_thread_blocked(
+            "github:acme/other#9",
+            {"head_sha": "other1", "bot_name": "mira-bot", "saved_at": 1e12},
+        )
+        writes_before = db.set_calls
+
+        # Transient get_setting failure must NOT overwrite the store with only the new key.
+        db.fail_get_setting = True
+        reactions._save_thread_blocked(
+            "github:acme/app#1",
+            {"head_sha": "abc123", "bot_name": "mira-bot", "saved_at": 1e12},
+        )
+        assert reactions._drop_thread_blocked("github:acme/other#9") is False
+        assert db.set_calls == writes_before
+
+        db.fail_get_setting = False
+        assert "github:acme/other#9" in reactions._load_thread_blocked()
+
+    @pytest.mark.asyncio
+    async def test_recheck_skips_when_threads_remain_sha_moved_or_db_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mira.fork import reactions
+
+        db = _FakeSettingsDB(last_sha="abc123")
+        monkeypatch.setattr(reactions, "_tb_db", lambda: db)
+        reactions._save_thread_blocked(
+            "github:acme/app#1",
+            {
+                "head_sha": "abc123",
+                "bot_name": "mira-bot",
+                "saved_at": 1e12,
+            },
+        )
+        pr_info = PRInfo(
+            title="PR",
+            description="",
+            base_branch="main",
+            head_branch="feat",
+            url="https://github.com/acme/app/pull/1",
+            number=1,
+            owner="acme",
+            repo="app",
+            head_sha="abc123",
+        )
+
+        # Still has an unresolved bot thread -> stays saved, skips re-check.
+        provider_open = _DismissalProvider(head_sha="abc123", unresolved=[MagicMock()])
+        with patch("mira.core.review_status.tracker.get_active", return_value=[]):
+            assert (
+                await reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider_open, pr_info=pr_info, bot_name="mira-bot"
+                )
+                is False
+            )
+        assert "github:acme/app#1" in reactions._load_thread_blocked()
+
+        # DB error on get_last_reviewed_sha -> fails closed and keeps saved entry.
+        db.fail_last_sha = True
+        provider_clean = _DismissalProvider(head_sha="abc123", unresolved=[])
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch("mira.platforms.handlers.run_pr_review", AsyncMock()) as mock_rev,
+        ):
+            assert (
+                await reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider_clean, pr_info=pr_info, bot_name="mira-bot"
+                )
+                is False
+            )
+        mock_rev.assert_not_called()
+        assert "github:acme/app#1" in reactions._load_thread_blocked()
+
+        # Empty last_reviewed_sha -> fails closed and keeps saved entry.
+        db.fail_last_sha = False
+        db.last_sha = ""
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch("mira.platforms.handlers.run_pr_review", AsyncMock()) as mock_rev,
+        ):
+            assert (
+                await reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider_clean, pr_info=pr_info, bot_name="mira-bot"
+                )
+                is False
+            )
+        mock_rev.assert_not_called()
+        assert "github:acme/app#1" in reactions._load_thread_blocked()
+
+        # Head SHA moved -> drops stale entry and skips re-check.
+        db.last_sha = "abc123"
+        provider_moved = _DismissalProvider(head_sha="def456", unresolved=[])
+        with patch("mira.core.review_status.tracker.get_active", return_value=[]):
+            assert (
+                await reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider_moved, pr_info=pr_info, bot_name="mira-bot"
+                )
+                is False
+            )
+        assert "github:acme/app#1" not in reactions._load_thread_blocked()
+
+    @pytest.mark.asyncio
+    async def test_atomic_drop_prevents_concurrent_double_run_and_preserves_newer_sha(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mira.fork import reactions
+
+        db = _FakeSettingsDB(last_sha="sha1")
+        monkeypatch.setattr(reactions, "_tb_db", lambda: db)
+        reactions._save_thread_blocked(
+            "github:acme/app#1",
+            {"head_sha": "sha1", "bot_name": "mira-bot", "saved_at": 1e12},
+        )
+        # Drop with wrong expected_sha must NOT remove sha1.
+        assert reactions._drop_thread_blocked("github:acme/app#1", expected_sha="sha0") is False
+        assert reactions._load_thread_blocked()["github:acme/app#1"]["head_sha"] == "sha1"
+
+        # Two concurrent dismissals both pass network checks -> only one claims & runs review.
+        gate = asyncio.Event()
+        arrived = 0
+
+        class _BarrierProvider(_DismissalProvider):
+            async def get_pr_info(self, pr_url: str) -> PRInfo:
+                nonlocal arrived
+                arrived += 1
+                if arrived == 2:
+                    gate.set()
+                await gate.wait()
+                return await super().get_pr_info(pr_url)
+
+        provider = _BarrierProvider(head_sha="sha1", unresolved=[])
+        pr_info = PRInfo(
+            title="PR",
+            description="",
+            base_branch="main",
+            head_branch="feat",
+            url="https://github.com/acme/app/pull/1",
+            number=1,
+            owner="acme",
+            repo="app",
+            head_sha="sha1",
+        )
+        run_review_mock = AsyncMock()
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch("mira.platforms.handlers.run_pr_review", run_review_mock),
+        ):
+            r1, r2 = await asyncio.gather(
+                reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider, pr_info=pr_info, bot_name="mira-bot"
+                ),
+                reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider, pr_info=pr_info, bot_name="mira-bot"
+                ),
+            )
+        assert sorted([r1, r2]) == [False, True]
+        assert run_review_mock.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_recheck_retries_transient_error_and_busy_then_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mira.fork import reactions
+        from mira.platforms.webhook_skips import SkipReason
+
+        monkeypatch.setattr(reactions, "_RECHECK_RETRY_SECONDS", 0)
+        db = _FakeSettingsDB(last_sha="sha1")
+        monkeypatch.setattr(reactions, "_tb_db", lambda: db)
+        reactions._save_thread_blocked(
+            "github:acme/app#1",
+            {"head_sha": "sha1", "bot_name": "mira-bot", "saved_at": 1e12},
+        )
+        provider = _DismissalProvider(head_sha="sha1", unresolved=[])
+        pr_info = await provider.get_pr_info("https://github.com/acme/app/pull/1")
+
+        attempts = 0
+
+        async def _flaky_review(**kwargs: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient")
+            if attempts == 2:
+                kwargs["on_skip"](SkipReason.BUSY)
+
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch("mira.platforms.handlers.run_pr_review", side_effect=_flaky_review),
+        ):
+            assert (
+                await reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider, pr_info=pr_info, bot_name="mira-bot"
+                )
+                is True
+            )
+        assert attempts == 3
+
+        # If head SHA moves before retry, stop immediately and do NOT restore stale entry.
+        reactions._save_thread_blocked(
+            "github:acme/app#1",
+            {"head_sha": "sha1", "bot_name": "mira-bot", "saved_at": 1e12},
+        )
+        retry_attempts = 0
+
+        async def _fail_then_push(**_kwargs: Any) -> None:
+            nonlocal retry_attempts
+            retry_attempts += 1
+            provider.head_sha = "sha2"
+            raise RuntimeError("transient")
+
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch("mira.platforms.handlers.run_pr_review", side_effect=_fail_then_push),
+        ):
+            assert (
+                await reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider, pr_info=pr_info, bot_name="mira-bot"
+                )
+                is False
+            )
+        assert retry_attempts == 1
+        assert "github:acme/app#1" not in reactions._load_thread_blocked()
+
+        # Exhausted retries restore saved entry (without overwriting newer SHAs),
+        # and missing repo lookup defaults is_private=False (fail-closed for public PRs).
+        provider.head_sha = "sha1"
+        db.repo_private = None
+        reactions._save_thread_blocked(
+            "github:acme/app#1",
+            {"head_sha": "sha1", "bot_name": "mira-bot", "saved_at": 1e12},
+        )
+        seen_private: list[bool] = []
+
+        async def _always_fail(**kwargs: Any) -> None:
+            seen_private.append(kwargs["is_private"])
+            raise RuntimeError("still failing")
+
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch("mira.platforms.handlers.run_pr_review", side_effect=_always_fail),
+        ):
+            assert (
+                await reactions.maybe_recheck_after_thread_dismissal(
+                    provider=provider, pr_info=pr_info, bot_name="mira-bot"
+                )
+                is False
+            )
+        assert seen_private == [False, False, False]
+        assert reactions._load_thread_blocked()["github:acme/app#1"]["head_sha"] == "sha1"
+
+        # Cancellation during retry get_pr_info restores saved entry and re-raises.
+        pr_info_calls = 0
+
+        class _CancelOnRetryProvider(_DismissalProvider):
+            async def get_pr_info(self, pr_url: str) -> PRInfo:
+                nonlocal pr_info_calls
+                pr_info_calls += 1
+                if pr_info_calls >= 2:
+                    raise asyncio.CancelledError()
+                return await super().get_pr_info(pr_url)
+
+        cancel_provider = _CancelOnRetryProvider(head_sha="sha1", unresolved=[])
+        with (
+            patch("mira.core.review_status.tracker.get_active", return_value=[]),
+            patch(
+                "mira.platforms.handlers.run_pr_review",
+                AsyncMock(side_effect=RuntimeError("transient")),
+            ),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await reactions.maybe_recheck_after_thread_dismissal(
+                provider=cancel_provider, pr_info=pr_info, bot_name="mira-bot"
+            )
+        assert reactions._load_thread_blocked()["github:acme/app#1"]["head_sha"] == "sha1"
+
+    @pytest.mark.asyncio
+    async def test_disagreement_reply_and_reject_trigger_recheck(self) -> None:
+        import json
+
+        from mira.platforms.github.webhook import handle_thread_reject
+        from mira.platforms.handlers import run_thread_reply
+
+        provider = _DismissalProvider(head_sha="abc123", unresolved=[])
+        pr_info = await provider.get_pr_info("https://github.com/acme/app/pull/1")
+        cfg = MiraConfig()
+
+        # 1) Disagreement reply in run_thread_reply resolves thread -> triggers re-check.
+        fake_llm = MagicMock()
+        fake_llm.complete_with_tools = AsyncMock(
+            return_value=json.dumps(
+                {"intent": "disagreement", "reply": "Fair point, resolving this thread."}
+            )
+        )
+        with (
+            patch("mira.platforms.handlers.load_config", return_value=cfg),
+            patch(
+                "mira.platforms.handlers.create_stage_llm",
+                AsyncMock(return_value=fake_llm),
+            ),
+            patch("mira.platforms.handlers.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.handlers._open_store", return_value=MagicMock()),
+            patch(
+                "mira.platforms.handlers.maybe_recheck_after_thread_dismissal", AsyncMock()
+            ) as mock_recheck,
+        ):
+            await run_thread_reply(
+                provider=provider,
+                pr_info=pr_info,
+                human_reply="board-view.ts calls this helper.",
+                comment_id=99,
+                original_suggestion="Unused helper",
+                thread_id="PRRT_1",
+                comment_path="src/geometry.ts",
+                comment_line=10,
+                actor="lucie",
+                bot_name="mira-bot",
+                platform="github",
+                user_id=42,
+            )
+        assert provider.resolved_ids == ["PRRT_1"]
+        mock_recheck.assert_awaited_once()
+
+        # 2) @bot reject in handle_thread_reject resolves thread -> triggers re-check.
+        provider.resolved_ids.clear()
+        app_auth = MagicMock()
+        app_auth.get_bot_identity = AsyncMock(return_value="mira-bot")
+        app_auth.get_installation_token = AsyncMock(return_value="tok")
+        payload = {
+            "comment": {
+                "id": 100,
+                "node_id": "PRRC_1",
+                "in_reply_to_id": 50,
+                "body": "@mira-bot reject false positive",
+                "path": "src/geometry.ts",
+                "user": {"login": "lucie", "id": 42},
+            },
+            "pull_request": {
+                "number": 1,
+                "title": "PR",
+                "state": "open",
+                "html_url": "https://github.com/acme/app/pull/1",
+                "base": {"ref": "main"},
+                "head": {"ref": "feat", "sha": "abc123"},
+            },
+            "repository": {
+                "owner": {"login": "acme"},
+                "name": "app",
+            },
+            "installation": {"id": 123},
+        }
+        with (
+            patch("mira.platforms.github.webhook.create_provider", return_value=provider),
+            patch("mira.platforms.github.webhook.load_config", return_value=cfg),
+            patch("mira.platforms.github.webhook.is_command_allowed", AsyncMock(return_value=True)),
+            patch("mira.platforms.github.webhook._record_human_reply"),
+            patch("mira.platforms.github.webhook._open_store", return_value=MagicMock()),
+            patch.object(
+                provider, "get_thread_id_for_comment", AsyncMock(return_value="PRRT_2"), create=True
+            ),
+            patch(
+                "mira.fork.reactions.maybe_recheck_after_thread_dismissal", AsyncMock()
+            ) as mock_reject_recheck,
+        ):
+            await handle_thread_reject(payload, app_auth, "mira-bot")
+        assert provider.resolved_ids == ["PRRT_2"]
+        mock_reject_recheck.assert_awaited_once()
