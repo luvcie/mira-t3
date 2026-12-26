@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,11 @@ async def _raw_get(app, path: str) -> tuple[int, bytes]:
     messages = [{"type": "http.request", "body": b"", "more_body": False}]
 
     async def receive():
-        return messages.pop(0)
+        if messages:
+            return messages.pop(0)
+        # A connected client sends nothing more, so a server blocks here. Starlette
+        # may call this again during the response to watch for http.disconnect.
+        return await asyncio.Event().wait()
 
     async def send(message):
         if message["type"] == "http.response.start":
