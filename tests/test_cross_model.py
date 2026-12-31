@@ -784,3 +784,77 @@ async def test_create_stage_llm_routes_standalone_stages_by_usage(
     )
     assert idx_cfg.model == "antigravity::claude-sonnet-5-5"
     assert chat_cfg.model == "antigravity::claude-opus-5-5"
+
+
+def test_select_avoids_exhausted_100_percent_buckets_in_favor_of_free_unmeasured_candidates() -> (
+    None
+):
+    from mira.llm.t3code.usage_probes import infer_usage_bucket_for_spec
+
+    assert infer_usage_bucket_for_spec("cursor::grok-4.7") == "grok"
+    assert infer_usage_bucket_for_spec("codex::gpt-6.3-astra") == "codex"
+    assert infer_usage_bucket_for_spec("antigravity::gemini-helium") == "agy.gemini"
+    assert infer_usage_bucket_for_spec("antigravity::claude-opus-5-5") == "agy.claude"
+    assert infer_usage_bucket_for_spec("claudeAgent::claude-sonnet-5-5") == "claude"
+    assert infer_usage_bucket_for_spec("opencode::opencode/deepseek-v4.1-flash-free") == "opencode"
+
+    cfg = T3CodeCrossModelConfig(
+        enabled=True,
+        stages=["review", "security", "summary"],
+        max_usage_percent=85.0,
+        max_usage_gap=20.0,
+        candidates=[
+            T3CodeCrossModelCandidate(
+                provider="antigravity", model="gemini-4-neon", usage_bucket="agy.gemini"
+            ),
+            T3CodeCrossModelCandidate(
+                provider="antigravity", model="claude-opus-5-5", usage_bucket="agy.claude"
+            ),
+            T3CodeCrossModelCandidate(
+                provider="codex", model="gpt-6.3-astra", usage_bucket="codex"
+            ),
+            T3CodeCrossModelCandidate(provider="cursor", model="grok-4.7", usage_bucket="grok"),
+            T3CodeCrossModelCandidate(
+                provider="claudeAgent", model="claude-opus-5-5", usage_bucket="claude"
+            ),
+            T3CodeCrossModelCandidate(
+                provider="opencode",
+                model="opencode/deepseek-v4.1-flash-free",
+                usage_bucket="opencode",
+            ),
+        ],
+    )
+    # All paid buckets at 100% or unavailable: must pick unmeasured opencode, never 100% grok/codex.
+    all_exhausted = {
+        "agy.gemini": BucketUsage(weekly_percent=100.0, five_hour_percent=100.0),
+        "agy.claude": BucketUsage(weekly_percent=100.0),
+        "codex": BucketUsage(weekly_percent=48.0, five_hour_percent=100.0),
+        "grok": BucketUsage(weekly_percent=100.0),
+        "claude": BucketUsage(unavailable=True),
+    }
+    selected = select_cross_model_targets(
+        cfg,
+        authoring=AuthoringContext(
+            primary_families=frozenset({"deepseek"}),
+            all_families=frozenset({"deepseek"}),
+        ),
+        usage=all_exhausted,
+    )
+    assert selected["review"].to_model_spec() == "opencode::opencode/deepseek-v4.1-flash-free"
+    assert selected["security"].to_model_spec() == "opencode::opencode/deepseek-v4.1-flash-free"
+    assert selected["summary"].to_model_spec() == "opencode::opencode/deepseek-v4.1-flash-free"
+
+    # When a paid bucket has healthy quota (<85%), it still beats unmeasured opencode.
+    some_healthy = {
+        **all_exhausted,
+        "codex": BucketUsage(weekly_percent=40.0, five_hour_percent=20.0),
+    }
+    selected_paid = select_cross_model_targets(
+        cfg,
+        authoring=AuthoringContext(
+            primary_families=frozenset({"gemini"}),
+            all_families=frozenset({"gemini"}),
+        ),
+        usage=some_healthy,
+    )
+    assert selected_paid["review"].to_model_spec() == "codex::gpt-6.3-astra"

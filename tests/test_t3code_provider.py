@@ -663,6 +663,146 @@ class TestT3CodeMcpProvider:
         assert primary.count("Sol") == 1 and "Opus 5.5 (medium)" in primary
         assert " + " in primary
 
+    async def test_fallback_skips_exhausted_and_unavailable_buckets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mira.llm.t3code import provider as provider_mod
+        from mira.llm.t3code.models import T3CodeCrossModelConfig
+        from mira.llm.t3code.usage_probes import BucketUsage
+
+        async def _fail_primary_only(srv: MockT3McpServer, name: str, args: dict[str, Any]):
+            if name == "t3_thread_wait" and args["threadId"] == "thread-1":
+                return {
+                    "isError": False,
+                    "structuredContent": {
+                        "threadId": "thread-1",
+                        "runId": "run-1",
+                        "status": "failed",
+                        "timedOut": False,
+                    },
+                }
+            if name == "t3_thread_read" and args["threadId"] == "thread-1":
+                return {
+                    "isError": False,
+                    "structuredContent": {
+                        "thread": {"threadId": "thread-1", "pendingRequestCount": 0},
+                        "recentRuns": [],
+                        "items": [
+                            {
+                                "itemId": "e1",
+                                "runId": "run-1",
+                                "type": "error",
+                                "text": "Rate limit exceeded (HTTP 429)",
+                                "textTruncated": False,
+                            }
+                        ],
+                        "hasMore": False,
+                    },
+                }
+            return None
+
+        async def fake_probe(buckets: set[str], **_kwargs: Any) -> dict[str, BucketUsage]:
+            return {
+                "codex": BucketUsage(weekly_percent=48.0, five_hour_percent=100.0),
+                "claude": BucketUsage(unavailable=True),
+                "agy.gemini": BucketUsage(weekly_percent=100.0),
+            }
+
+        monkeypatch.setattr(provider_mod, "probe_buckets", fake_probe)
+        mock = MockT3McpServer(handler=_fail_primary_only)
+        cfg = LLMConfig(
+            provider="t3code",
+            model="antigravity::gemini-4-neon",
+            t3code=T3CodeConfig(
+                endpoint="http://127.0.0.1:13773/mcp",
+                cross_model=T3CodeCrossModelConfig(enabled=True, usage_probes=True),
+                fallback=T3CodeFallbackConfig(
+                    enabled=True,
+                    targets=[
+                        "codex::gpt-6.2-sol",
+                        "claudeAgent::claude-sonnet-5-5",
+                        "antigravity::gemini-4-neon",
+                        "opencode::opencode/deepseek-v4.1-flash-free",
+                    ],
+                ),
+            ),
+        )
+        provider = T3CodeProvider(cfg, transport=mock.transport())
+        res = await provider.complete([{"role": "user", "content": "hi"}], json_mode=True)
+        assert json.loads(res)["summary"] == "Looks good."
+        launches = [args for name, args in mock.calls if name == "t3_thread_launch"]
+        # Primary (antigravity) failed, codex (100% 5h) and claudeAgent (unavailable) were skipped
+        # without launching threads, and opencode ran immediately.
+        assert [item["modelSelection"]["instanceId"] for item in launches] == [
+            "antigravity",
+            "opencode",
+        ]
+
+    async def test_fallback_all_exhausted_raises_primary_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mira.llm.t3code import provider as provider_mod
+        from mira.llm.t3code.models import T3CodeCrossModelConfig
+        from mira.llm.t3code.usage_probes import BucketUsage
+
+        async def _fail_primary(srv: MockT3McpServer, name: str, args: dict[str, Any]):
+            if name == "t3_thread_wait" and args["threadId"] == "thread-1":
+                return {
+                    "isError": False,
+                    "structuredContent": {
+                        "threadId": "thread-1",
+                        "runId": "run-1",
+                        "status": "failed",
+                        "timedOut": False,
+                    },
+                }
+            if name == "t3_thread_read" and args["threadId"] == "thread-1":
+                return {
+                    "isError": False,
+                    "structuredContent": {
+                        "thread": {"threadId": "thread-1", "pendingRequestCount": 0},
+                        "recentRuns": [],
+                        "items": [
+                            {
+                                "itemId": "e1",
+                                "runId": "run-1",
+                                "type": "error",
+                                "text": "Rate limit exceeded (HTTP 429)",
+                                "textTruncated": False,
+                            }
+                        ],
+                        "hasMore": False,
+                    },
+                }
+            return None
+
+        async def fake_probe(buckets: set[str], **_kwargs: Any) -> dict[str, BucketUsage]:
+            return {
+                "codex": BucketUsage(five_hour_percent=100.0),
+                "claude": BucketUsage(unavailable=True),
+            }
+
+        monkeypatch.setattr(provider_mod, "probe_buckets", fake_probe)
+        mock = MockT3McpServer(handler=_fail_primary)
+        cfg = LLMConfig(
+            provider="t3code",
+            model="antigravity::gemini-4-neon",
+            t3code=T3CodeConfig(
+                endpoint="http://127.0.0.1:13773/mcp",
+                cross_model=T3CodeCrossModelConfig(enabled=True, usage_probes=True),
+                fallback=T3CodeFallbackConfig(
+                    enabled=True,
+                    targets=["codex::gpt-6.2-sol", "claudeAgent::claude-sonnet-5-5"],
+                ),
+            ),
+        )
+        provider = T3CodeProvider(cfg, transport=mock.transport())
+        with pytest.raises(LLMError) as exc_info:
+            await provider.complete([{"role": "user", "content": "hi"}], json_mode=True)
+        assert exc_info.value.code == "t3code_usage_limit"
+        launches = [args for name, args in mock.calls if name == "t3_thread_launch"]
+        assert len(launches) == 1
+
     async def test_needs_input_aborts_immediately_and_interrupts(self) -> None:
         async def _needs_input(srv: MockT3McpServer, name: str, args: dict[str, Any]):
             if name == "t3_thread_wait":

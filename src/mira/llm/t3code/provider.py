@@ -43,6 +43,11 @@ from mira.llm.t3code.models import (
     T3ThreadExecutionRecord,
     parse_t3code_model_spec,
 )
+from mira.llm.t3code.usage_probes import (
+    BucketUsage,
+    infer_usage_bucket_for_spec,
+    probe_buckets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1419,8 +1424,41 @@ class T3CodeProvider:
         targets = self._candidate_targets()
         max_attempts = max(1, min(self.config.max_retries, 3))
         last_error: Exception | None = None
+        fallback_usage: dict[str, BucketUsage] | None = None
 
         for target_idx, (spec_str, effort, opts) in enumerate(targets):
+            if target_idx > 0 and t3.cross_model.enabled and t3.cross_model.usage_probes:
+                if fallback_usage is None:
+                    needed = {
+                        b
+                        for fb_spec, _, _ in targets[1:]
+                        if (b := infer_usage_bucket_for_spec(fb_spec)) is not None
+                    }
+                    try:
+                        fallback_usage = (
+                            await probe_buckets(
+                                needed,
+                                cache_ttl_seconds=t3.cross_model.usage_cache_ttl_seconds,
+                            )
+                            if needed
+                            else {}
+                        )
+                    except Exception as exc:
+                        logger.debug("Fallback usage probe lookup failed: %s", exc)
+                        fallback_usage = {}
+                bucket_name = infer_usage_bucket_for_spec(spec_str)
+                bucket = fallback_usage.get(bucket_name) if bucket_name else None
+                if bucket is not None and bucket.is_exhausted:
+                    reason = (
+                        "unavailable" if bucket.unavailable else f"{bucket.max_percent:g}% used"
+                    )
+                    logger.warning(
+                        "Skipping T3 fallback target %s (bucket %s is %s)",
+                        spec_str,
+                        bucket_name,
+                        reason,
+                    )
+                    continue
             is_last_target = target_idx == len(targets) - 1
             for attempt in range(1, max_attempts + 1):
                 try:
