@@ -105,6 +105,11 @@ class BucketUsage:
         pct = self.max_percent
         return pct if pct is not None else 0.0
 
+    @property
+    def is_exhausted(self) -> bool:
+        """True when the bucket is unavailable or at 100% usage in any window."""
+        return self.unavailable or (self.max_percent is not None and self.max_percent >= 100.0)
+
 
 # In-memory cache: bucket_group -> (fetched_monotonic, ttl, {bucket_key: BucketUsage})
 _probe_cache: dict[str, tuple[float, float, dict[str, BucketUsage]]] = {}
@@ -685,6 +690,28 @@ async def probe_grok_usage(*, timeout: float = 15.0) -> dict[str, BucketUsage]:
         if proc is not None:
             await _cleanup_process(proc)
     return {}
+
+
+def infer_usage_bucket_for_spec(spec_str: str | None) -> str | None:
+    """Map a ``<provider>::<model>`` spec to its quota probe bucket, or None if unprobed."""
+    if not spec_str or not spec_str.strip():
+        return None
+    from mira.llm.t3code.models import parse_t3code_model_spec
+
+    parsed = parse_t3code_model_spec(spec_str)
+    prov = (parsed.provider_instance_id or "").strip().lower()
+    model = (parsed.model or spec_str).strip().lower()
+    if "/" in model:
+        model = model.rsplit("/", 1)[-1]
+    if prov in {"antigravity", "agy"}:
+        return "agy.gemini" if "gemini" in model else "agy.claude"
+    if prov in {"claudeagent", "claude"}:
+        return "claude"
+    if prov == "codex":
+        return "codex"
+    if prov == "grok" or "grok" in model:
+        return "grok"
+    return prov or None
 
 
 def _bucket_to_probe_group(bucket: str) -> str | None:

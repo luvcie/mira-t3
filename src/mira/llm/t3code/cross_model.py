@@ -149,7 +149,7 @@ def infer_usage_bucket(candidate: T3CodeCrossModelCandidate) -> str:
         return "claude"
     if prov == "codex":
         return "codex"
-    if prov == "grok":
+    if prov == "grok" or fam == "grok":
         return "grok"
     return prov
 
@@ -551,6 +551,10 @@ def select_cross_model_targets(
                 measured.append(bucket.sort_percent)
         return min(measured) if measured else None
 
+    def _is_exhausted(cand: T3CodeCrossModelCandidate) -> bool:
+        bucket = usage_map.get(infer_usage_bucket(cand))
+        return bucket is not None and bucket.is_exhausted
+
     def _usage_rank(idx_cand: tuple[int, T3CodeCrossModelCandidate]) -> tuple[int, float, int]:
         idx, cand = idx_cand
         bucket = usage_map.get(infer_usage_bucket(cand))
@@ -558,9 +562,9 @@ def select_cross_model_targets(
             return (0, 0.0, idx)
         if bucket is None:
             # Unmeasured healthy buckets rank behind measured healthy buckets,
-            # but ahead of explicitly unavailable/expired buckets.
+            # but ahead of explicitly unavailable/exhausted buckets.
             return (1, 0.0, idx)
-        if bucket.unavailable:
+        if bucket.is_exhausted:
             return (2, 100.0, idx)
         return (0, bucket.sort_percent, idx)
 
@@ -589,6 +593,7 @@ def select_cross_model_targets(
             enforce_band: bool,
             enforce_cap: bool,
             enforce_cooldown: bool,
+            allow_exhausted: bool,
             extra_family: str | None,
         ) -> list[tuple[int, T3CodeCrossModelCandidate]]:
             out: list[tuple[int, T3CodeCrossModelCandidate]] = []
@@ -602,6 +607,8 @@ def select_cross_model_targets(
                     continue
                 if enforce_cooldown and in_cooldown(cand.provider):
                     continue
+                if not allow_exhausted and _is_exhausted(cand):
+                    continue
                 if enforce_cap and not _is_under_cap(cand):
                     continue
                 if (
@@ -613,44 +620,48 @@ def select_cross_model_targets(
                 out.append((idx, cand))
             return out
 
-        seen_tiers: set[tuple[frozenset[str], bool, bool, bool, str | None]] = set()
-        tiers: list[tuple[frozenset[str], bool, bool, bool, str | None]] = []
+        seen_tiers: set[tuple[frozenset[str], bool, bool, bool, bool, str | None]] = set()
+        tiers: list[tuple[frozenset[str], bool, bool, bool, bool, str | None]] = []
         if band_ceiling is not None:
             # Usage goes first: pick inside the low-usage band, preferring
             # non-authoring (and distinct-from-review) families inside that band.
             tiers.extend(
                 [
-                    (exclude_families, True, True, True, prefer_distinct_family_from),
-                    (exclude_families, True, True, True, None),
-                    (primary_exclude, True, True, True, prefer_distinct_family_from),
-                    (primary_exclude, True, True, True, None),
-                    (frozenset(), True, True, True, prefer_distinct_family_from),
-                    (frozenset(), True, True, True, None),
+                    (exclude_families, True, True, True, False, prefer_distinct_family_from),
+                    (exclude_families, True, True, True, False, None),
+                    (primary_exclude, True, True, True, False, prefer_distinct_family_from),
+                    (primary_exclude, True, True, True, False, None),
+                    (frozenset(), True, True, True, False, prefer_distinct_family_from),
+                    (frozenset(), True, True, True, False, None),
                 ]
             )
         tiers.extend(
             [
-                (exclude_families, False, True, True, prefer_distinct_family_from),
-                (exclude_families, False, True, True, None),
-                (primary_exclude, False, True, True, prefer_distinct_family_from),
-                (primary_exclude, False, True, True, None),
-                (exclude_families, False, False, True, None),
-                (primary_exclude, False, False, True, None),
-                (frozenset(), False, True, True, None),
-                (frozenset(), False, False, True, None),
-                (frozenset(), False, False, False, None),
+                (exclude_families, False, True, True, False, prefer_distinct_family_from),
+                (exclude_families, False, True, True, False, None),
+                (primary_exclude, False, True, True, False, prefer_distinct_family_from),
+                (primary_exclude, False, True, True, False, None),
+                (exclude_families, False, False, True, False, None),
+                (primary_exclude, False, False, True, False, None),
+                (frozenset(), False, True, True, False, None),
+                (frozenset(), False, False, True, False, None),
+                (exclude_families, False, False, True, True, None),
+                (primary_exclude, False, False, True, True, None),
+                (frozenset(), False, False, True, True, None),
+                (frozenset(), False, False, False, True, None),
             ]
         )
         for tier in tiers:
             if tier in seen_tiers:
                 continue
             seen_tiers.add(tier)
-            fams, enforce_band, enforce_cap, enforce_cd, extra_fam = tier
+            fams, enforce_band, enforce_cap, enforce_cd, allow_exhausted, extra_fam = tier
             pool = _filter(
                 fams=fams,
                 enforce_band=enforce_band,
                 enforce_cap=enforce_cap,
                 enforce_cooldown=enforce_cd,
+                allow_exhausted=allow_exhausted,
                 extra_family=extra_fam,
             )
             if pool:
