@@ -184,9 +184,9 @@ index:
 # and its repos and authors take a "forgejo:" prefix (entries without one are GitHub-only).
 # On GitHub, CI is check runs and commit statuses; on Forgejo it is commit statuses
 # (Mira's own "Mira" status is ignored), and Mira waits until CI reports at least one,
-# so repositories without CI need require_ci_success: false. That setting is
-# deployment-wide: it disables CI enforcement for ALL enabled repositories on both
-# GitHub and Forgejo, so in a mixed setup prefer adding CI to the Forgejo repos.
+# so repositories without CI need require_ci_success: false. Set it under overrides
+# for just those repositories, since at the top level it turns off CI enforcement for
+# ALL enabled repositories on both GitHub and Forgejo.
 # On Forgejo, Mira's token account approves and merges, so it needs write access to
 # the repo and must be allowed to merge into the base branch. Forgejo does not let a
 # PR's author approve it, so PRs opened by that account are approved by no one.
@@ -207,6 +207,7 @@ index:
 #   approve: true
 #   approve_message: "Auto-approved by [Mira](https://miracode.ai/) ({model}, confidence {score}/5, 0 issues found)."
 #   merge: true
+#   merge_authors: []    # merge only these authors' PRs and just approve the rest (empty = merge them all)
 #   min_confidence: 5
 #   require_walkthrough: true
 #   allow_suggestions: false
@@ -225,3 +226,8 @@ index:
 #     - manual-review
 #     - wip
 #     - mira-paused
+#   overrides:  # per-repo replacements for anything above except platforms and repos
+#     forgejo:owner/repo:
+#       require_ci_success: false
+#       allowed_authors: [forgejo:owner, forgejo:friend]
+#       merge_authors: [forgejo:friend]

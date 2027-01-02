@@ -285,7 +285,8 @@ async def maybe_run_auto_merge(
         if is_current():
             del _ci_generation[key]
 
-    if config.auto_merge.enabled is not True or platform not in ("github", "forgejo"):
+    policy = config.auto_merge.for_repo(f"{owner}/{repo}", platform)
+    if policy.enabled is not True or platform not in ("github", "forgejo"):
         release()
         return
 
@@ -293,7 +294,7 @@ async def maybe_run_auto_merge(
         from mira.core.auto_merge import maybe_auto_merge
 
         outcome = await maybe_auto_merge(
-            cfg=config.auto_merge,
+            cfg=policy,
             provider=provider,
             owner=owner,
             repo=repo,
@@ -312,7 +313,7 @@ async def maybe_run_auto_merge(
         return outcome
 
     if wait_until is None:
-        wait_until = time.time() + config.auto_merge.ci_wait_minutes * 60
+        wait_until = time.time() + policy.ci_wait_minutes * 60
 
     async def wait_for_ci() -> None:
         loop = asyncio.get_running_loop()
@@ -339,7 +340,7 @@ async def maybe_run_auto_merge(
     # A newer evaluation that started while this one awaited owns the PR now.
     if (
         outcome.ci_pending
-        and config.auto_merge.ci_wait_minutes > 0
+        and policy.ci_wait_minutes > 0
         and wait_until > time.time()
         and is_current()
     ):
@@ -357,7 +358,7 @@ async def maybe_run_auto_merge(
                 "pr_url": pr_url,
                 "head_sha": head_sha,
                 "bot_name": bot_name,
-                "score": confidence.score if confidence else config.auto_merge.min_confidence,
+                "score": confidence.score if confidence else policy.min_confidence,
                 "reviewer_label": result.reviewer_label,
                 "wait_until": wait_until,
             },

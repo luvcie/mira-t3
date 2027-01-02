@@ -791,7 +791,17 @@ async def maybe_auto_merge(
                 logger.warning("Auto-approve failed for %s: %s", pr_url, msg)
                 return AutoMergeOutcome(eligible=True, approved=False, merged=False, reason=msg)
 
-        if cfg.merge:
+        merging = cfg.merge
+        if merging and cfg.merge_authors:
+            merging = author.lower() in _for_platform(cfg.merge_authors, platform)
+            if not merging:
+                logger.info(
+                    "Leaving %s unmerged: author %r not in auto_merge.merge_authors",
+                    pr_url,
+                    author,
+                )
+
+        if merging:
             if still_current is not None and not still_current():
                 return AutoMergeOutcome(eligible=False, approved=approved, reason=superseded.reason)
             merge_verb, merge_body = forge.merge_call(method, expected_sha, pr, number)
