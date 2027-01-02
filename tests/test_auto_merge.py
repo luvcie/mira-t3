@@ -1715,3 +1715,127 @@ async def test_forgejo_bot_comment_without_an_id_still_blocks(_app_db: Any) -> N
     assert outcome.reason == "1 unresolved bot review thread(s)"
     assert api.approved_payloads == []
     assert api.merge_payloads == []
+
+
+_FJ_KEY = "forgejo:octo-org/demo-app"
+
+
+def test_overrides_replace_only_what_they_set() -> None:
+    cfg = AutoMergeConfig(
+        enabled=True,
+        merge=False,
+        allowed_authors=["forgejo:octo-dev"],
+        overrides={
+            "forgejo:Octo-Org/Demo-App": {"merge": True, "require_ci_success": False},
+            "octo-org/demo-app": {"allowed_authors": []},
+        },
+    )
+    forgejo = cfg.for_repo("octo-org/demo-app", "forgejo")
+    assert (forgejo.merge, forgejo.require_ci_success) == (True, False)
+    assert (forgejo.enabled, forgejo.allowed_authors) == (True, ["forgejo:octo-dev"])
+
+    # The same-named GitHub repo only gets its own override, where [] is a value too.
+    github = cfg.for_repo("octo-org/demo-app", "github")
+    assert (github.merge, github.require_ci_success) == (False, True)
+    assert github.allowed_authors == []
+
+    assert cfg.for_repo("octo-org/other", "forgejo") == cfg
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"demo-app": {}},
+        {"octo-org/": {}},
+        {"gitlab:octo-org/demo-app": {}},
+        {"octo-org/demo-app": {"merge_author": ["octo-dev"]}},
+        {"octo-org/demo-app": {"min_confidence": 6}},
+        {"octo-org/demo-app": {}, "github:Octo-Org/demo-app": {}},
+    ],
+)
+def test_overrides_reject_mistakes(overrides: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        AutoMergeConfig(overrides=overrides)
+
+
+@pytest.mark.asyncio
+async def test_override_does_not_add_a_repo_to_the_allowlist() -> None:
+    api = _MockForgejoMergeApi()
+    cfg = AutoMergeConfig(
+        enabled=True,
+        platforms=["forgejo"],
+        repos=["forgejo:octo-org/other"],
+        overrides={_FJ_KEY: {"merge": True}},
+    )
+    outcome = await _forgejo_merge(api, cfg.for_repo("octo-org/demo-app", "forgejo"))
+    assert not outcome.eligible
+    assert api.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("merge_authors", "merged"),
+    [
+        ([], True),
+        (["forgejo:Octo-Dev"], True),
+        (["forgejo:someone-else"], False),
+        # An unprefixed login is GitHub's, so it never merges a Forgejo PR.
+        (["octo-dev"], False),
+    ],
+)
+async def test_merge_authors_limits_merging_but_not_approval(
+    merge_authors: list[str], merged: bool
+) -> None:
+    api = _MockForgejoMergeApi()
+    outcome = await _forgejo_merge(api, _fj_cfg(merge_authors=merge_authors))
+    assert (outcome.eligible, outcome.approved, outcome.merged) == (True, True, merged)
+    assert len(api.approved_payloads) == 1
+    assert len(api.merge_payloads) == int(merged)
+
+
+@pytest.mark.asyncio
+async def test_merge_authors_does_not_make_an_author_eligible() -> None:
+    api = _MockForgejoMergeApi()
+    cfg = _fj_cfg(allowed_authors=["forgejo:someone-else"], merge_authors=["forgejo:octo-dev"])
+    outcome = await _forgejo_merge(api, cfg)
+    assert not outcome.eligible
+    assert (api.approved_payloads, api.merge_payloads) == ([], [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default", "override", "runs"),
+    [(True, False, False), (False, True, True)],
+)
+async def test_review_hook_uses_the_repos_own_policy(
+    monkeypatch: pytest.MonkeyPatch, default: bool, override: bool, runs: bool
+) -> None:
+    from mira.config import MiraConfig
+    from mira.core import auto_merge
+    from mira.fork import reactions
+
+    seen: list[AutoMergeConfig] = []
+
+    async def fake_merge(*, cfg: AutoMergeConfig, **_: Any) -> Any:
+        seen.append(cfg)
+        return auto_merge.AutoMergeOutcome(eligible=True, approved=True, merged=False, reason="ok")
+
+    monkeypatch.setattr(auto_merge, "maybe_auto_merge", fake_merge)
+    config = MiraConfig(
+        auto_merge=AutoMergeConfig(
+            enabled=default, overrides={_FJ_KEY: {"enabled": override, "min_confidence": 4}}
+        )
+    )
+    await reactions.maybe_run_auto_merge(
+        config=config,
+        provider=_DummyForgejoProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://forge.example.test/octo-org/demo-app/pulls/7",
+        head_sha="abc12345",
+        result=_clean_result(),
+        bot_name="mira",
+        platform="forgejo",
+    )
+    assert [cfg.min_confidence for cfg in seen] == ([4] if runs else [])
