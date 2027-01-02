@@ -177,6 +177,9 @@ class T3CodeCrossModelConfig(BaseModel):
     # Falls back to `candidates` when empty.
     light_candidates: list[T3CodeCrossModelCandidate] = Field(default_factory=list)
     subagent_window_seconds: int = Field(default=7200, ge=60)
+    # Keep looking this long for the thread that wrote a PR. A PR's webhook usually arrives
+    # before T3 Code links the PR to its thread. PRs without a thread wait the full time.
+    author_wait_seconds: int = Field(default=0, ge=0, le=300)
 
 
 class T3CodeConfig(BaseModel):
