@@ -1839,3 +1839,150 @@ async def test_review_hook_uses_the_repos_own_policy(
         platform="forgejo",
     )
     assert [cfg.min_confidence for cfg in seen] == ([4] if runs else [])
+
+
+def _finding(severity: Severity) -> ReviewComment:
+    return ReviewComment(
+        path="src/app.ts",
+        line=3,
+        end_line=None,
+        severity=severity,
+        category="bug",
+        title="Unchecked input",
+        body="Validate it.",
+        confidence=0.9,
+    )
+
+
+async def _review_on(
+    platform: str, api: Any, cfg: AutoMergeConfig, result: ReviewResult, **kwargs: Any
+) -> Any:
+    return await maybe_auto_merge(
+        cfg=cfg,
+        provider=_DummyForgejoProvider() if platform == "forgejo" else _DummyProvider(),
+        owner="octo-org",
+        repo="demo-app",
+        number=7,
+        pr_url="https://example.test/octo-org/demo-app/pulls/7",
+        head_sha="abc12345",
+        result=result,
+        bot_name=kwargs.pop("bot_name", "mira"),
+        platform=platform,
+        transport=httpx.MockTransport(api.handler),
+        **kwargs,
+    )
+
+
+def _request_cfg(**kwargs: Any) -> AutoMergeConfig:
+    settings = {"request_changes": True, **kwargs}
+    return AutoMergeConfig(enabled=True, platforms=["github", "forgejo"], **settings)
+
+
+_BOTH_FORGES = pytest.mark.parametrize(
+    ("platform", "make_api"),
+    [("github", _MockGitHubMergeApi), ("forgejo", _MockForgejoMergeApi)],
+)
+
+
+@pytest.mark.asyncio
+@_BOTH_FORGES
+async def test_findings_to_fix_request_changes(platform: str, make_api: Any) -> None:
+    api = make_api(pr_overrides={"mergeable": False})
+    result = _clean_result(
+        score=2,
+        comments=[_finding(Severity.BLOCKER), _finding(Severity.NITPICK)],
+        reviewer_label="6.2 Sol (high)",
+    )
+    outcome = await _review_on(platform, api, _request_cfg(), result)
+    assert (outcome.changes_requested, outcome.approved, outcome.merged) == (True, False, False)
+    assert api.approved_payloads == [
+        {
+            "commit_id": "abc12345",
+            "event": "REQUEST_CHANGES",
+            "body": "Changes requested by [Mira](https://miracode.ai/) (6.2 Sol (high)): "
+            "1 finding to fix.",
+        }
+    ]
+    assert api.merge_payloads == []
+
+
+@pytest.mark.asyncio
+@_BOTH_FORGES
+@pytest.mark.parametrize(
+    ("cfg", "result", "pr"),
+    [
+        # Off by default.
+        ({"request_changes": False}, {"comments": [Severity.BLOCKER]}, {}),
+        # Nothing that has to be fixed.
+        ({}, {"comments": [Severity.SUGGESTION]}, {}),
+        ({}, {"score": 3}, {}),
+        # Mira would never approve these, so its request could never be cleared.
+        ({"repos": ["octo-org/other"]}, {"comments": [Severity.BLOCKER]}, {}),
+        ({"allowed_authors": ["someone-else"]}, {"comments": [Severity.BLOCKER]}, {}),
+        ({"exclude_paths": ["src/**"]}, {"comments": [Severity.BLOCKER]}, {}),
+        ({}, {"comments": [Severity.BLOCKER]}, {"labels": [{"name": "wip"}]}),
+        ({}, {"comments": [Severity.BLOCKER]}, {"draft": True}),
+        # The review is of an older commit.
+        (
+            {},
+            {"comments": [Severity.BLOCKER]},
+            {"head": {"sha": "newer999", "repo": {"full_name": "octo-org/demo-app"}}},
+        ),
+    ],
+)
+async def test_changes_are_not_requested(
+    platform: str, make_api: Any, cfg: dict[str, Any], result: dict[str, Any], pr: dict[str, Any]
+) -> None:
+    api = make_api(pr_overrides=pr)
+    review = _clean_result(
+        score=result.get("score", 2), comments=[_finding(s) for s in result.get("comments", [])]
+    )
+    outcome = await _review_on(platform, api, _request_cfg(**cfg), review)
+    assert not outcome.changes_requested
+    assert api.approved_payloads == []
+
+
+@pytest.mark.asyncio
+@_BOTH_FORGES
+async def test_key_issues_alone_request_changes(platform: str, make_api: Any) -> None:
+    api = make_api()
+    result = _clean_result(key_issues=[KeyIssue(issue="Data loss", path="src/app.ts", line=3)])
+    assert (await _review_on(platform, api, _request_cfg(), result)).changes_requested
+
+
+@pytest.mark.asyncio
+@_BOTH_FORGES
+async def test_refused_or_superseded_request_is_reported(platform: str, make_api: Any) -> None:
+    result = _clean_result(comments=[_finding(Severity.WARNING)])
+    refused = make_api(approve_status=422)
+    assert not (await _review_on(platform, refused, _request_cfg(), result)).changes_requested
+
+    superseded = make_api()
+    outcome = await _review_on(
+        platform, superseded, _request_cfg(), result, still_current=lambda: False
+    )
+    assert not outcome.changes_requested
+    assert superseded.approved_payloads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_name", ["mira", "another-name"])
+async def test_forgejo_own_request_does_not_block_the_later_approval(bot_name: str) -> None:
+    # The token's account is "mira" whatever the configured bot name is.
+    own = {"id": 1, "user": {"login": "mira"}, "state": "REQUEST_CHANGES"}
+    api = _MockForgejoMergeApi(reviews=[own])
+    outcome = await _review_on(
+        "forgejo", api, _request_cfg(merge=False), _clean_result(), bot_name=bot_name
+    )
+    assert outcome.approved
+
+
+def test_request_changes_needs_approve() -> None:
+    with pytest.raises(ValueError, match="needs approve"):
+        AutoMergeConfig(request_changes=True, approve=False)
+    with pytest.raises(ValueError, match="needs approve"):
+        AutoMergeConfig(request_changes=True, overrides={"octo-org/demo-app": {"approve": False}})
+    AutoMergeConfig(
+        request_changes=True,
+        overrides={"octo-org/demo-app": {"approve": False, "request_changes": False}},
+    )

@@ -206,6 +206,7 @@ index:
 #   method: repo  # repo (the forge's own setting) | merge | squash | rebase | auto (squash only after review fix rounds)
 #   approve: true
 #   approve_message: "Auto-approved by [Mira](https://miracode.ai/) ({model}, confidence {score}/5, 0 issues found)."
+#   request_changes: false  # request changes when a review finds something to fix (needs approve)
 #   merge: true
 #   merge_authors: []    # merge only these authors' PRs and just approve the rest (empty = merge them all)
 #   min_confidence: 5

@@ -48,6 +48,7 @@ class AutoMergeOutcome:
     eligible: bool
     approved: bool = False
     merged: bool = False
+    changes_requested: bool = False
     reason: str = ""
     # True when the only blocker is CI that has not finished yet (worth re-checking later).
     ci_pending: bool = False
@@ -126,6 +127,23 @@ def _for_platform(entries: list[str], platform: str) -> set[str]:
     return out
 
 
+def _out_of_scope(cfg: AutoMergeConfig, repo_full: str, platform: str) -> str | None:
+    """Why the policy does not cover this repository, or None when it does."""
+    if not cfg.enabled:
+        return "auto_merge disabled"
+    if platform not in cfg.platforms:
+        return f"platform {platform} not in auto_merge.platforms"
+    if cfg.repos and repo_full.lower() not in _for_platform(cfg.repos, platform):
+        return f"repo {repo_full} not in auto_merge.repos allowlist"
+    return None
+
+
+def _findings_to_fix(result: ReviewResult) -> int:
+    """How many findings are serious enough to request changes for."""
+    comments = sum(1 for c in result.comments if c.severity >= Severity.WARNING)
+    return comments or len(result.key_issues)
+
+
 def check_review_eligibility(
     cfg: AutoMergeConfig,
     repo_full: str,
@@ -133,16 +151,8 @@ def check_review_eligibility(
     platform: str = "github",
 ) -> tuple[bool, str]:
     """Deterministic pre-flight checks against the review result alone."""
-    if not cfg.enabled:
-        return False, "auto_merge disabled"
-
-    if platform not in cfg.platforms:
-        return False, f"platform {platform} not in auto_merge.platforms"
-
-    if cfg.repos:
-        allowed_repos = _for_platform(cfg.repos, platform)
-        if repo_full.lower() not in allowed_repos:
-            return False, f"repo {repo_full} not in auto_merge.repos allowlist"
+    if out_of_scope := _out_of_scope(cfg, repo_full, platform):
+        return False, out_of_scope
 
     if result.skipped_reason:
         return False, f"review skipped ({result.skipped_reason})"
@@ -421,7 +431,7 @@ async def _has_human_changes_requested(
     owner: str,
     repo: str,
     number: int,
-    bot_login: str,
+    own_logins: frozenset[str],
     page: dict[str, Any] = _GITHUB_PAGE,
 ) -> bool:
     """Return True if the latest decisive human review on the PR requested changes."""
@@ -433,12 +443,12 @@ async def _has_human_changes_requested(
     if reviews is None:
         return True  # fail closed
     latest_by_user: dict[str, str] = {}
-    bot_norm = bot_login.removesuffix("[bot]").lower()
+    own = {login.removesuffix("[bot]").lower() for login in own_logins}
     # Oldest first, so each reviewer's newest decisive review wins whatever order the
     # forge lists them in (GitHub already lists them oldest first).
     for rev in sorted(reviews, key=lambda r: int(r.get("id") or 0)):
         login = _login(rev.get("user")).removesuffix("[bot]").lower()
-        if not login or login == bot_norm:
+        if not login or login in own:
             continue
         state = str(rev.get("state") or "").upper()
         # Forgejo names it REQUEST_CHANGES and keeps the state of a dismissed review,
@@ -576,7 +586,11 @@ async def maybe_auto_merge(
     transport: httpx.AsyncBaseTransport | None = None,
     still_current: Callable[[], bool] | None = None,
 ) -> AutoMergeOutcome:
-    """Evaluate all safety guardrails and optionally approve + SHA-locked merge a PR."""
+    """Evaluate all safety guardrails and optionally approve + SHA-locked merge a PR.
+
+    With ``request_changes``, a review with findings to fix requests changes instead, but
+    only on a PR Mira could approve later, since that approval is what clears the request.
+    """
     repo_full = f"{owner}/{repo}"
     if platform not in ("github", "forgejo"):
         return AutoMergeOutcome(
@@ -584,7 +598,11 @@ async def maybe_auto_merge(
         )
 
     ok, reason = check_review_eligibility(cfg, repo_full, result, platform)
-    if not ok:
+    to_fix = _findings_to_fix(result)
+    requesting = (
+        cfg.request_changes and to_fix > 0 and _out_of_scope(cfg, repo_full, platform) is None
+    )
+    if not ok and not requesting:
         if cfg.enabled:
             logger.info("Auto-merge skipped for %s: %s", pr_url, reason)
         return AutoMergeOutcome(eligible=False, reason=reason)
@@ -612,7 +630,7 @@ async def maybe_auto_merge(
             return AutoMergeOutcome(eligible=False, reason="PR is a draft")
         if pr.get("merged"):
             return AutoMergeOutcome(eligible=False, reason="PR is already merged")
-        if pr.get("mergeable") is False:
+        if pr.get("mergeable") is False and not requesting:
             return AutoMergeOutcome(eligible=False, reason="PR has merge conflicts")
 
         live_sha = str((pr.get("head") or {}).get("sha") or "")
@@ -671,7 +689,40 @@ async def maybe_auto_merge(
                     logger.info("Auto-merge skipped for %s: %s", pr_url, msg)
                     return AutoMergeOutcome(eligible=False, reason=msg)
 
-        if await _has_human_changes_requested(client, owner, repo, number, bot_name, forge.page):
+        if requesting:
+            if still_current is not None and not still_current():
+                return AutoMergeOutcome(eligible=False, reason="superseded by a newer evaluation")
+            label = (reviewer_label or result.reviewer_label or "").strip()
+            request_resp = await client.post(
+                f"/repos/{owner}/{repo}/pulls/{number}/reviews",
+                json={
+                    "commit_id": expected_sha,
+                    # GitHub and Forgejo share this name, unlike the approve event.
+                    "event": "REQUEST_CHANGES",
+                    "body": (
+                        f"Changes requested by [Mira](https://miracode.ai/)"
+                        f"{f' ({label})' if label else ''}: {to_fix} "
+                        f"{'finding' if to_fix == 1 else 'findings'} to fix."
+                    ),
+                },
+            )
+            if request_resp.status_code >= 300:
+                logger.warning(
+                    "Requesting changes failed for %s (HTTP %d): %s",
+                    pr_url,
+                    request_resp.status_code,
+                    request_resp.text[:200],
+                )
+                return AutoMergeOutcome(eligible=False, reason=reason)
+            logger.info("Requested changes on %s at %s: %s", pr_url, expected_sha[:8], reason)
+            return AutoMergeOutcome(eligible=False, changes_requested=True, reason=reason)
+
+        # The token's account can differ from bot_name on Forgejo, and Mira's own request
+        # must not count as a human's or it could never approve the fix.
+        self_username = getattr(provider, "_self_username", None)
+        token_login = str(await self_username() or "").lower() if callable(self_username) else ""
+        own_logins = frozenset({bot_name.lower(), token_login} - {""})
+        if await _has_human_changes_requested(client, owner, repo, number, own_logins, forge.page):
             msg = "human reviewer requested changes"
             logger.info("Auto-merge skipped for %s: %s", pr_url, msg)
             return AutoMergeOutcome(eligible=False, reason=msg)
@@ -708,10 +759,6 @@ async def maybe_auto_merge(
         if cfg.require_ci_success:
             # Mira posts its status with the token, so trust only the token's own account.
             # If that account is unknown, trust none: Mira's status then counts as CI.
-            self_username = getattr(provider, "_self_username", None)
-            token_login = (
-                str(await self_username() or "").lower() if callable(self_username) else ""
-            )
             bot_logins = frozenset({token_login} - {""})
             ci_ok, ci_reason, ci_pending = await forge.check_ci(
                 client, owner, repo, expected_sha, bot_logins
