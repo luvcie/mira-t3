@@ -56,6 +56,9 @@ llm:
     #   # Usage goes first: cross-model family avoidance only picks within
     #   # `min_usage + max_usage_gap` percentage points of the lowest-usage bucket.
     #   max_usage_gap: 20
+    #   # Look this long for the thread that wrote a new PR, since T3 Code may link it just
+    #   # after the webhook arrives. PRs without a thread wait the full time (default 0).
+    #   author_wait_seconds: 60
     #   # Omit default_target so external/teammate PRs also route by lowest usage.
     #   candidates:
     #     - provider: antigravity

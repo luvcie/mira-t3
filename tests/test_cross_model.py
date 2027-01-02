@@ -12,6 +12,7 @@ import pytest
 
 from mira.config import LLMConfig
 from mira.fork.stage_routing import apply_stage_override as _apply_stage_override
+from mira.llm.t3code import cross_model
 from mira.llm.t3code.cross_model import (
     AuthoringContext,
     BucketUsage,
@@ -24,7 +25,11 @@ from mira.llm.t3code.cross_model import (
     model_family,
     select_cross_model_targets,
 )
-from mira.llm.t3code.models import T3CodeCrossModelCandidate, T3CodeCrossModelConfig
+from mira.llm.t3code.models import (
+    T3CodeConfig,
+    T3CodeCrossModelCandidate,
+    T3CodeCrossModelConfig,
+)
 from mira.llm.t3code.usage_probes import (
     _read_codex_rollout_fallback,
     _run_capped_subprocess,
@@ -858,3 +863,68 @@ def test_select_avoids_exhausted_100_percent_buckets_in_favor_of_free_unmeasured
         usage=some_healthy,
     )
     assert selected_paid["review"].to_model_spec() == "codex::gpt-6.3-astra"
+
+
+def test_match_project_by_the_prs_repository_whatever_the_folder_is_called() -> None:
+    projects = [
+        {
+            "id": "p-other-forge",
+            "title": "dotfiles",
+            "repositoryIdentity": {"canonicalKey": "github.com/octo/dotfiles"},
+        },
+        {
+            "id": "p-dotfiles",
+            "title": ".dotfiles",
+            "workspaceRoot": "/home/dev/.dotfiles",
+            "repositoryIdentity": {"canonicalKey": "forge.example.test/octo/dotfiles"},
+        },
+    ]
+    url = "https://forge.example.test/octo/dotfiles/pulls/7"
+    assert _match_project_id(projects, "dotfiles", owner="octo", pr_url=url) == "p-dotfiles"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wait", "linked_after", "looks", "families"),
+    [
+        (0, 1, 1, {"claude"}),
+        (0, 2, 1, set()),  # no waiting by default
+        (60, 3, 3, {"claude"}),  # stops as soon as the thread is linked
+        (12, 99, 4, set()),  # looks at 0, 5, 10 and 12 seconds, then gives up
+    ],
+)
+async def test_author_lookup_waits_for_the_thread_to_be_linked(
+    monkeypatch: pytest.MonkeyPatch,
+    wait: int,
+    linked_after: int,
+    looks: int,
+    families: set[str],
+) -> None:
+    now = 0.0
+    seen = 0
+
+    async def look_up(*_: object, **__: object) -> AuthoringContext:
+        nonlocal seen
+        seen += 1
+        if seen < linked_after:
+            return AuthoringContext()
+        return AuthoringContext(frozenset({"claude"}), frozenset({"claude"}), ("t1",))
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(cross_model, "_look_up_authoring_families", look_up)
+    monkeypatch.setattr(cross_model.asyncio, "sleep", sleep)
+    monkeypatch.setattr(cross_model.time, "monotonic", lambda: now)
+
+    cfg = T3CodeConfig(cross_model=T3CodeCrossModelConfig(author_wait_seconds=wait))
+    authoring = await cross_model.detect_authoring_model_families(
+        cfg,
+        owner="octo",
+        repo="demo",
+        pr_url="https://github.com/octo/demo/pull/7",
+        pr_number=7,
+    )
+    assert (seen, authoring.all_families) == (looks, families)
+    assert now <= wait

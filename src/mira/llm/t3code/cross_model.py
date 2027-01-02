@@ -49,6 +49,9 @@ _REVIEW_SUBAGENT_PREFIXES = (
 # because fork PRs or unrelated threads commonly share them.
 _GENERIC_BRANCH_NAMES = frozenset({"main", "master", "develop", "dev", "trunk"})
 
+# Pause between looks for a PR's authoring thread while author_wait_seconds lasts.
+_AUTHOR_POLL_SECONDS = 5.0
+
 
 @dataclass(frozen=True)
 class AuthoringContext:
@@ -215,6 +218,7 @@ def _match_project_id(
     repo: str,
     *,
     owner: str = "",
+    pr_url: str = "",
 ) -> str | None:
     items = projects.get("projects") if isinstance(projects, dict) else projects
     if not isinstance(items, list):
@@ -223,6 +227,13 @@ def _match_project_id(
     full_slug = f"{owner}/{repo}".strip("/").lower() if owner else ""
     if not needle:
         return None
+
+    # The PR's own host/owner/repo wins, whatever the project or its folder is called.
+    if pr_url:
+        for proj in items:
+            pid = (proj.get("projectId") or proj.get("id")) if isinstance(proj, dict) else None
+            if isinstance(pid, str) and pid and _project_identity_verified(items, pid, pr_url):
+                return pid
 
     # Pass 1: exact owner/repo repository identity match.
     if full_slug:
@@ -307,6 +318,32 @@ async def detect_authoring_model_families(
     pr_number: int,
     head_branch: str = "",
 ) -> AuthoringContext:
+    """Find the model families that authored this PR, waiting up to ``author_wait_seconds``."""
+    deadline = time.monotonic() + t3_cfg.cross_model.author_wait_seconds
+    while True:
+        authoring = await _look_up_authoring_families(
+            t3_cfg,
+            owner=owner,
+            repo=repo,
+            pr_url=pr_url,
+            pr_number=pr_number,
+            head_branch=head_branch,
+        )
+        remaining = deadline - time.monotonic()
+        if authoring.matched_thread_ids or remaining <= 0:
+            return authoring
+        await asyncio.sleep(min(_AUTHOR_POLL_SECONDS, remaining))
+
+
+async def _look_up_authoring_families(
+    t3_cfg: T3CodeConfig,
+    *,
+    owner: str,
+    repo: str,
+    pr_url: str,
+    pr_number: int,
+    head_branch: str = "",
+) -> AuthoringContext:
     """Inspect local T3 Code threads to find model families that authored this PR."""
     try:
         token = resolve_t3code_token(t3_cfg)
@@ -325,7 +362,7 @@ async def detect_authoring_model_families(
         verified = False
         try:
             proj_payload = await client.list_projects(environment_id=t3_cfg.environment_id)
-            project_id = _match_project_id(proj_payload, repo, owner=owner)
+            project_id = _match_project_id(proj_payload, repo, owner=owner, pr_url=pr_url)
             if project_id:
                 verified = _project_identity_verified(proj_payload, project_id, pr_url)
         except Exception as exc:
