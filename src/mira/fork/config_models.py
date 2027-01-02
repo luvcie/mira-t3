@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MergeMethod = Literal["repo", "merge", "squash", "rebase", "auto"]
 
@@ -18,6 +18,7 @@ class AutoMergeOverride(BaseModel):
     enabled: bool | None = None
     approve: bool | None = None
     approve_message: str | None = None
+    request_changes: bool | None = None
     merge: bool | None = None
     merge_authors: list[str] | None = None
     method: MergeMethod | None = None
@@ -46,6 +47,9 @@ class AutoMergeConfig(BaseModel):
         "Auto-approved by [Mira](https://miracode.ai/) "
         "({model}, confidence {score}/5, 0 issues found)."
     )
+    # Submit a "changes requested" review when a review finds blockers, warnings or key issues.
+    # Only Mira's next approval clears it, so this needs approve.
+    request_changes: bool = False
     merge: bool = True
     # Merge only these authors' PRs and just approve everyone else's. Empty = merge every
     # PR that passes. Written like allowed_authors, which still decides who is eligible.
@@ -115,3 +119,13 @@ class AutoMergeConfig(BaseModel):
         if override is None:
             return self
         return self.model_copy(update=override.model_dump(exclude_none=True))
+
+    @model_validator(mode="after")
+    def _requested_changes_can_be_cleared(self) -> AutoMergeConfig:
+        policies = [self]
+        for key in self.overrides:
+            platform, _, repo_full = key.partition(":")
+            policies.append(self.for_repo(repo_full, platform))
+        if any(policy.request_changes and not policy.approve for policy in policies):
+            raise ValueError("auto_merge.request_changes needs approve: only an approval clears it")
+        return self

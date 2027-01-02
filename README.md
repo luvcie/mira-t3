@@ -17,6 +17,7 @@
 - Waits for running CI instead of skipping, and on GitHub keeps those waits across restarts.
 - Merges the way the repo is set to by default: Forgejo's default merge style, or on GitHub the first allowed of merge commit, squash and rebase.
 - `method: auto` squashes only when the PR needed review fix rounds, otherwise merges.
+- Optionally requests changes when a review finds something to fix, until Mira approves a later push.
 - Per-repo overrides for every approval and merge setting, and a list of authors whose PRs are merged while everyone else's are only approved.
 - Per-repo merge policy in the dashboard, including a list of users whose commits are never squashed (for projects that grade per-author commit history).
 
